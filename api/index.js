@@ -153,6 +153,22 @@
 //     Completions normale (confermato che funziona), non serve la
 //     traduzione Responses API dei punti 12-13.
 //
+// 16) moonshotai.kimi-k3 (GA su Bedrock dal 18 set 2026): NON è su
+//     bedrock-mantle (404 "model does not exist", confermato dal model card
+//     AWS: endpoint supportato = solo bedrock-runtime). Va chiamato su
+//         https://bedrock-runtime.<regione>.amazonaws.com/openai/v1/chat/completions
+//     e l'id "moonshotai.kimi-k3" da solo non è invocabile on-demand: serve
+//     un inference profile, "global.moonshotai.kimi-k3" (qualsiasi regione
+//     commerciale) o "us.moonshotai.kimi-k3" (solo regioni US). Il proxy
+//     riscrive da solo l'id che manda Janitor (default: global., cambiabile
+//     con KIMI_K3_PROFILE=us) e usa l'endpoint runtime, saltando tutta la
+//     logica Mantle (regione/prefisso/Responses). Reasoning: su K3 è già
+//     attivo di default a livello "max" (sopra il nostro "high"), quindi
+//     non mando reasoning_effort. Chat Completions su runtime è stato
+//     verificato con "max_completion_tokens", quindi rinomino max_tokens.
+//     La soglia minima di token è più bassa di 100.000 perché il limite di
+//     output di K3 su Bedrock non è documentato (vedi KIMI_K3_MIN_TOKENS).
+//
 // CONFIGURAZIONE (tutta opzionale, su Vercel > Project > Settings >
 // Environment Variables — se non le imposti il proxy si comporta come la
 // versione base, nessuna rottura):
@@ -187,6 +203,40 @@ const DEFAULT_REGION = 'us-east-1'; // dove girano i tuoi modelli "principali" (
 const FALLBACK_REGION = 'us-west-2'; // seconda regione nota per Mantle: tentativo automatico se un modello nuovo non è raggiungibile sulla default
 const FETCH_TIMEOUT_MS = 280_000; // resta sotto i 300s di maxDuration, per rispondere con un errore leggibile invece di un hard-kill
 const MIN_MAX_TOKENS_WITH_REASONING = 100_000; // tetto alto "di margine": il modello lo usa solo se ne ha bisogno, non è un target
+
+// --- Modelli serviti SOLO da bedrock-runtime (non esistono su Mantle) ---
+const RUNTIME_REGION = process.env.BEDROCK_RUNTIME_REGION || 'us-east-1'; // il profilo global. funziona da qualsiasi regione commerciale
+const KIMI_K3_MIN_TOKENS = Number(process.env.KIMI_K3_MIN_TOKENS) || 32_768; // il reasoning di K3 consuma molti token: max_tokens troppo bassi = risposta vuota
+const KIMI_K3_RE = /^(?:(us|global)\.)?moonshotai\.kimi-k3$/i;
+
+function isRuntimeModel(model = '') {
+  return KIMI_K3_RE.test(model);
+}
+
+// "moonshotai.kimi-k3" -> "global.moonshotai.kimi-k3" (inference profile
+// obbligatorio). Se Janitor manda già us./global. lo lascia com'è.
+function normalizeModelId(model = '') {
+  const m = KIMI_K3_RE.exec(model);
+  if (!m) return model;
+  if (m[1]) return model.toLowerCase();
+  const profile = (process.env.KIMI_K3_PROFILE || 'global').toLowerCase() === 'us' ? 'us' : 'global';
+  return `${profile}.moonshotai.kimi-k3`;
+}
+
+function bedrockRuntimeUrl(region) {
+  return `https://bedrock-runtime.${region}.amazonaws.com/openai/v1/chat/completions`;
+}
+
+// Adatta il body ai modelli runtime PRIMA della copia di sicurezza per il
+// retry, così anche il retry parte già corretto. Muta body in-place.
+function prepareBodyForRuntime(body) {
+  if (!isRuntimeModel(body.model)) return;
+  body.model = normalizeModelId(body.model);
+  if (body.max_tokens != null && body.max_completion_tokens == null) {
+    body.max_completion_tokens = body.max_tokens;
+  }
+  delete body.max_tokens;
+}
 
 // Alcuni modelli su Mantle vogliono il path "/openai/v1/..." invece del
 // normale "/v1/...", ma restano sulla Chat Completions API: non è
@@ -299,6 +349,8 @@ const REASONING_OVERRIDES = [
   // che voglia un booleano invece dell'effort scalare. Se il retry scatta
   // sempre su questo modello, prova a scommentare:
   // { match: /zai\.glm-4\.7-flash/i, params: { reasoning: { enabled: true } } },
+  // Kimi K3: reasoning già attivo di default a livello "max" -> non inviare nulla.
+  { match: /moonshotai\.kimi-k3/i, params: {}, minTokens: KIMI_K3_MIN_TOKENS, tokenField: 'max_completion_tokens' },
 ];
 
 // Se true, aggiunge anche una direttiva nel system prompt che spinge il
@@ -347,8 +399,10 @@ function applyMaxThinking(body) {
       body.reasoning_effort = 'high';
     }
 
-    if (!body.max_tokens || body.max_tokens < MIN_MAX_TOKENS_WITH_REASONING) {
-      body.max_tokens = MIN_MAX_TOKENS_WITH_REASONING;
+    const tokenField = (override && override.tokenField) || 'max_tokens';
+    const minTokens = (override && override.minTokens) || MIN_MAX_TOKENS_WITH_REASONING;
+    if (!body[tokenField] || body[tokenField] < minTokens) {
+      body[tokenField] = minTokens;
     }
 
     maybeInjectSystemDirective(body);
@@ -831,6 +885,13 @@ async function fetchBedrockAny(chatBody, headers, route, responsesMode, timeoutM
 // chiamate (vedi punto 11 in cima al file).
 async function callBedrockSmart(body, headers, timeoutMs) {
   const model = body.model || '';
+
+  // Modelli solo-runtime (Kimi K3): endpoint diverso, niente auto-correzioni Mantle.
+  if (isRuntimeModel(model)) {
+    const url = bedrockRuntimeUrl(RUNTIME_REGION);
+    const response = await fetchBedrock(body, headers, url, timeoutMs);
+    return { response, url, region: RUNTIME_REGION, prefix: false, responsesMode: false, corrected: false };
+  }
   let finalRoute = resolveRoute(model);
   let responsesMode = usesResponsesApi(model);
   let corrected = false;
@@ -918,6 +979,7 @@ async function handler(req, res) {
       return res.status(400).json({ error: 'Body mancante o non valido.' });
     }
 
+    prepareBodyForRuntime(body);
     const model = body.model || '(modello non specificato)';
 
     // Iniezione dinamica del thinking/reasoning, con copia di sicurezza per il retry
