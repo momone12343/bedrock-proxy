@@ -162,9 +162,9 @@
 //     commerciale) o "us.moonshotai.kimi-k3" (solo regioni US). Il proxy
 //     riscrive da solo l'id che manda Janitor (default: global., cambiabile
 //     con KIMI_K3_PROFILE=us) e usa l'endpoint runtime, saltando tutta la
-//     logica Mantle (regione/prefisso/Responses). Reasoning: su K3 è già
-//     attivo di default a livello "max" (sopra il nostro "high"), quindi
-//     non mando reasoning_effort. Chat Completions su runtime è stato
+//     logica Mantle (regione/prefisso/Responses). Reasoning: su K3 il
+//     default è già "max" (sopra il nostro "high"); lo invio comunque
+//     esplicitamente come reasoning_effort: "max" per bloccarlo lì. Chat Completions su runtime è stato
 //     verificato con "max_completion_tokens", quindi rinomino max_tokens.
 //     La soglia minima di token è più bassa di 100.000 perché il limite di
 //     output di K3 su Bedrock non è documentato (vedi KIMI_K3_MIN_TOKENS).
@@ -349,8 +349,9 @@ const REASONING_OVERRIDES = [
   // che voglia un booleano invece dell'effort scalare. Se il retry scatta
   // sempre su questo modello, prova a scommentare:
   // { match: /zai\.glm-4\.7-flash/i, params: { reasoning: { enabled: true } } },
-  // Kimi K3: reasoning già attivo di default a livello "max" -> non inviare nulla.
-  { match: /moonshotai\.kimi-k3/i, params: {}, minTokens: KIMI_K3_MIN_TOKENS, tokenField: 'max_completion_tokens' },
+  // Kimi K3: reasoning bloccato esplicitamente a "max" (valori Moonshot: low | high | max).
+  // Se Bedrock rifiutasse il campo, il retry senza reasoning ricade sul default di K3, che è già "max".
+  { match: /moonshotai\.kimi-k3/i, params: { reasoning_effort: 'max' }, minTokens: KIMI_K3_MIN_TOKENS, tokenField: 'max_completion_tokens' },
 ];
 
 // Se true, aggiunge anche una direttiva nel system prompt che spinge il
