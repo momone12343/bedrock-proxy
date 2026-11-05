@@ -53,6 +53,8 @@
 //    a 800s o 1800s) e la soglia minima di max_tokens riservata quando il
 //    reasoning è attivo (2048 -> 100.000, su richiesta: è un tetto di
 //    margine, il modello non è obbligato a usarlo tutto).
+//    (AGGIORNAMENTO: "high" è il massimo solo per lo schema generico; i
+//    modelli più recenti vanno oltre, vedi punto 18.)
 //
 // 9) URL Mantle dinamico: alcuni modelli (xai.grok-4.3 e altri, vedi
 //    OPENAI_PREFIX_MODELS) vogliono il path "/openai/v1/..." invece del
@@ -169,6 +171,42 @@
 //     La soglia minima di token è più bassa di 100.000 perché il limite di
 //     output di K3 su Bedrock non è documentato (vedi KIMI_K3_MIN_TOKENS).
 //
+// 17) zai.glm-5.3 (GA su Bedrock dal 5 ott 2026): stesso schema di Kimi K3.
+//     Model card AWS: endpoint supportato = solo bedrock-runtime (NON
+//     Mantle), Chat Completions supportata, e l'id base "zai.glm-5.3" non è
+//     invocabile: serve l'inference profile "global.zai.glm-5.3" (default,
+//     cambiabile con GLM_5_3_PROFILE=us) o "us.zai.glm-5.3" (solo regioni
+//     US). Per non duplicare codice la logica "solo runtime" ora è una
+//     tabella (RUNTIME_MODELS): un nuovo modello runtime = una riga lì +
+//     un override in REASONING_OVERRIDES. Reasoning sempre attivo, valori
+//     low|medium|high|xhigh|max (default max; "none" e "minimal" danno
+//     errore di validazione): lo invio esplicitamente come "max".
+//     Output massimo 128K; soglia minima di token 32.768 (GLM_5_3_MIN_TOKENS)
+//     perché su runtime 1 token di output consuma 10 token di quota: un
+//     max_tokens da 100.000 ne riserverebbe un milione a richiesta.
+//     NOTA: l'accesso al modello è limitato ai clienti idonei (contatta il
+//     tuo account team AWS): un errore di autorizzazione è quello.
+//     NON ancora testato contro l'endpoint reale.
+//
+// 18) REASONING AL MASSIMO PER OGNI MODELLO. Il punto 8 ("high" per tutti)
+//     valeva per lo schema generico Mantle, ma i modelli recenti espongono
+//     livelli più alti e il massimo cambia da modello a modello (verificato
+//     su model card/blog AWS e documentazione, novembre 2026):
+//         kimi-k3, glm-5.3 ............ max    (override, punti 16-17)
+//         gpt-5.6-sol/terra/luna ...... max
+//         gpt-5.4, gpt-5.5 ............ xhigh  (fonti non-AWS: da confermare)
+//         grok-4.6 e successivi ....... xhigh
+//         tutto il resto .............. high   (gpt-oss, gemma-4, grok-4.3...)
+//     Tabella MAX_EFFORT_RULES. Se un livello oltre "high" viene rifiutato
+//     con un errore di validazione (400/422), il proxy ritenta con "high"
+//     PRIMA di rinunciare del tutto al reasoning, e se lo ricorda
+//     (effortCache) per le chiamate successive. Prima, un valore non
+//     accettato avrebbe fatto cadere il reasoning del tutto.
+//     Il livello effettivo di ogni chiamata compare nel log (?log).
+//     NOTA: con Chat Completions, Grok 4.6/4.7 NON restituisce i token di
+//     reasoning (lo dice AWS): "Sta ragionando? no" nel log è normale per
+//     loro anche se il reasoning è attivo.
+//
 // CONFIGURAZIONE (tutta opzionale, su Vercel > Project > Settings >
 // Environment Variables — se non le imposti il proxy si comporta come la
 // versione base, nessuna rottura):
@@ -184,6 +222,10 @@
 //                        anche la pagina di log qui sotto: in browser non
 //                        puoi mandare header custom, quindi lì la stessa
 //                        chiave si passa come "?key=...".
+//   Solo per i modelli bedrock-runtime (Kimi K3, GLM 5.3):
+//   BEDROCK_RUNTIME_REGION                -> regione runtime (default us-east-1)
+//   KIMI_K3_PROFILE / GLM_5_3_PROFILE     -> "global" (default) o "us"
+//   KIMI_K3_MIN_TOKENS / GLM_5_3_MIN_TOKENS -> soglia minima token (default 32768)
 //
 // COME VEDERE IL LOG:
 //   https://<tuo-progetto>.vercel.app/api/<nome-file>?log        (tabella HTML)
@@ -207,20 +249,31 @@ const MIN_MAX_TOKENS_WITH_REASONING = 100_000; // tetto alto "di margine": il mo
 // --- Modelli serviti SOLO da bedrock-runtime (non esistono su Mantle) ---
 const RUNTIME_REGION = process.env.BEDROCK_RUNTIME_REGION || 'us-east-1'; // il profilo global. funziona da qualsiasi regione commerciale
 const KIMI_K3_MIN_TOKENS = Number(process.env.KIMI_K3_MIN_TOKENS) || 32_768; // il reasoning di K3 consuma molti token: max_tokens troppo bassi = risposta vuota
-const KIMI_K3_RE = /^(?:(us|global)\.)?moonshotai\.kimi-k3$/i;
+const GLM_5_3_MIN_TOKENS = Number(process.env.GLM_5_3_MIN_TOKENS) || 32_768; // GLM 5.3 ragiona sempre (default "max"): stesso discorso. Output max 128K; su runtime 1 token di output = 10 token di quota
 
-function isRuntimeModel(model = '') {
-  return KIMI_K3_RE.test(model);
+// id base -> inference profile obbligatorio. Per aggiungere un altro modello
+// solo-runtime: una riga qui + (se serve) un override in REASONING_OVERRIDES.
+const RUNTIME_MODELS = [
+  { re: /^(?:(us|global)\.)?moonshotai\.kimi-k3$/i, base: 'moonshotai.kimi-k3', profileEnv: 'KIMI_K3_PROFILE' },
+  { re: /^(?:(us|global)\.)?zai\.glm-5\.3$/i,       base: 'zai.glm-5.3',        profileEnv: 'GLM_5_3_PROFILE' },
+];
+
+function findRuntimeModel(model = '') {
+  return RUNTIME_MODELS.find((r) => r.re.test(model));
 }
 
-// "moonshotai.kimi-k3" -> "global.moonshotai.kimi-k3" (inference profile
-// obbligatorio). Se Janitor manda già us./global. lo lascia com'è.
+function isRuntimeModel(model = '') {
+  return Boolean(findRuntimeModel(model));
+}
+
+// "zai.glm-5.3" -> "global.zai.glm-5.3" (inference profile obbligatorio).
+// Se Janitor manda già us./global. lo lascia com'è.
 function normalizeModelId(model = '') {
-  const m = KIMI_K3_RE.exec(model);
-  if (!m) return model;
-  if (m[1]) return model.toLowerCase();
-  const profile = (process.env.KIMI_K3_PROFILE || 'global').toLowerCase() === 'us' ? 'us' : 'global';
-  return `${profile}.moonshotai.kimi-k3`;
+  const entry = findRuntimeModel(model);
+  if (!entry) return model;
+  if (entry.re.exec(model)[1]) return model.toLowerCase();
+  const profile = (process.env[entry.profileEnv] || 'global').toLowerCase() === 'us' ? 'us' : 'global';
+  return `${profile}.${entry.base}`;
 }
 
 function bedrockRuntimeUrl(region) {
@@ -341,6 +394,36 @@ const NO_REASONING_PATTERNS = [
   /palmyra-vision/i, // modello vision-only
 ];
 
+// ----------------------------------------------------------------------
+// LIVELLO DI REASONING MASSIMO PER MODELLO — vedi punto 18 in cima al file.
+// Regole in ordine: vince la prima che combacia. Se un modello non
+// combacia con nessuna regola, si usa DEFAULT_MAX_EFFORT ("high", il
+// massimo dello schema generico Mantle). Per aggiungere un modello che
+// supera "high": una riga qui. Se il livello scelto viene rifiutato con un
+// errore di validazione, l'handler scende da solo a "high" (e se lo
+// ricorda in effortCache), quindi un valore troppo ottimistico non rompe
+// la chat e non fa perdere il reasoning.
+// I modelli con override in REASONING_OVERRIDES (Kimi K3, GLM 5.3) NON
+// passano da qui: il loro livello è fissato nell'override.
+// ----------------------------------------------------------------------
+const DEFAULT_MAX_EFFORT = 'high';
+const MAX_EFFORT_RULES = [
+  { match: /openai\.gpt-5\.6/i, effort: 'max' },                // none|low|medium|high|xhigh|max (documentato AWS)
+  { match: /openai\.gpt-5\.[45]\b/i, effort: 'xhigh' },        // none|low|medium|high|xhigh (fonti non-AWS)
+  { match: /xai\.grok-4\.(?:[6-9]|\d{2,})/i, effort: 'xhigh' }, // low|medium|high|xhigh (documentato AWS, da 4.6 in poi; grok-4.3 resta "high")
+];
+
+// Livelli confermati/ricordati per modello dopo un'auto-correzione. Si
+// azzera al riavvio dell'istanza, come routeCache.
+const effortCache = new Map();
+const ABOVE_HIGH = new Set(['xhigh', 'max']);
+
+function resolveEffort(model = '') {
+  if (effortCache.has(model)) return effortCache.get(model);
+  const rule = MAX_EFFORT_RULES.find((r) => r.match.test(model));
+  return rule ? rule.effort : DEFAULT_MAX_EFFORT;
+}
+
 // Override manuali per modelli specifici. Se con i test scopri che un
 // modello vuole una forma diversa da "reasoning_effort", aggiungilo qui:
 // non serve toccare il resto del file. "match" viene testato con .test(model).
@@ -352,6 +435,9 @@ const REASONING_OVERRIDES = [
   // Kimi K3: reasoning bloccato esplicitamente a "max" (valori Moonshot: low | high | max).
   // Se Bedrock rifiutasse il campo, il retry senza reasoning ricade sul default di K3, che è già "max".
   { match: /moonshotai\.kimi-k3/i, params: { reasoning_effort: 'max' }, minTokens: KIMI_K3_MIN_TOKENS, tokenField: 'max_completion_tokens' },
+  // GLM 5.3 (solo bedrock-runtime): reasoning sempre attivo, valori low|medium|high|xhigh|max
+  // (none/minimal = errore di validazione). Bloccato a "max", che è anche il default del modello.
+  { match: /zai\.glm-5\.3$/i, params: { reasoning_effort: 'max' }, minTokens: GLM_5_3_MIN_TOKENS, tokenField: 'max_completion_tokens' },
 ];
 
 // Se true, aggiunge anche una direttiva nel system prompt che spinge il
@@ -384,11 +470,14 @@ function maybeInjectSystemDirective(body) {
 
 // Muta `body` in-place aggiungendo il reasoning "al massimo" nella forma
 // giusta per il modello richiesto, e restituisce una copia PROFONDA del
-// body originale (pre-modifica) da usare per il retry di sicurezza.
+// body originale (pre-modifica) da usare per il retry di sicurezza, più il
+// livello di effort scalare scelto (null se il modello usa un override con
+// forma propria o se il reasoning è saltato).
 function applyMaxThinking(body) {
   const original = structuredClone(body); // clone profondo: niente reference condivise con body.messages
   const model = body.model || '';
   const skip = shouldSkipReasoning(model);
+  let effort = null;
 
   if (!skip) {
     const override = findOverride(model);
@@ -397,7 +486,9 @@ function applyMaxThinking(body) {
     } else {
       // Campo unico documentato da AWS per bedrock-mantle Chat Completions,
       // valido "for all Amazon Bedrock models powered by Project Mantle".
-      body.reasoning_effort = 'high';
+      // Il livello è il massimo noto per questo modello (vedi punto 18).
+      effort = resolveEffort(model);
+      body.reasoning_effort = effort;
     }
 
     const tokenField = (override && override.tokenField) || 'max_tokens';
@@ -409,7 +500,7 @@ function applyMaxThinking(body) {
     maybeInjectSystemDirective(body);
   }
 
-  return { originalBody: original, wasModified: !skip };
+  return { originalBody: original, wasModified: !skip, effort };
 }
 
 // ============================================================================
@@ -530,6 +621,8 @@ function renderLogHtml(entries, persistent) {
       ? `<details><summary>anteprima ragionamento</summary><pre>${escapeHtml(e.reasoningPreview)}</pre></details>`
       : '';
     const note = [
+      e.reasoningEffort ? `effort: ${escapeHtml(e.reasoningEffort)}` : '',
+      e.effortSteppedDown ? `effort abbassato a ${escapeHtml(e.effortSteppedDown)}` : '',
       e.responsesMode ? 'via Responses API' : '',
       e.routeAutoCorrected ? 'route auto-corretta' : '',
       e.usedFallbackWithoutReasoning ? 'retry senza reasoning' : '',
@@ -887,7 +980,7 @@ async function fetchBedrockAny(chatBody, headers, route, responsesMode, timeoutM
 async function callBedrockSmart(body, headers, timeoutMs) {
   const model = body.model || '';
 
-  // Modelli solo-runtime (Kimi K3): endpoint diverso, niente auto-correzioni Mantle.
+  // Modelli solo-runtime (Kimi K3, GLM 5.3): endpoint diverso, niente auto-correzioni Mantle.
   if (isRuntimeModel(model)) {
     const url = bedrockRuntimeUrl(RUNTIME_REGION);
     const response = await fetchBedrock(body, headers, url, timeoutMs);
@@ -984,12 +1077,13 @@ async function handler(req, res) {
     const model = body.model || '(modello non specificato)';
 
     // Iniezione dinamica del thinking/reasoning, con copia di sicurezza per il retry
-    const { originalBody, wasModified } = applyMaxThinking(body);
+    const { originalBody, wasModified, effort } = applyMaxThinking(body);
 
     logEntry = {
       model,
       stream: Boolean(body.stream),
       reasoningSkipped: !wasModified,
+      reasoningEffort: wasModified ? (body.reasoning_effort || null) : null,
       usedOverride: Boolean(findOverride(model)),
       usedFallbackWithoutReasoning: false,
     };
@@ -1012,6 +1106,26 @@ async function handler(req, res) {
     // con timeout per non restare appesi fino al limite hard di Vercel ---
     let attempt = await callBedrockSmart(body, headers, FETCH_TIMEOUT_MS);
 
+    // --- Passo 1 (punto 18): se il livello di reasoning oltre "high"
+    // (xhigh/max) è stato rifiutato con un errore di validazione, scendi a
+    // "high" invece di rinunciare subito al reasoning, e ricordalo per le
+    // chiamate successive di questo modello. Non scatta per i modelli con
+    // override (Kimi K3, GLM 5.3): lì effort è null. ---
+    if (
+      !attempt.response.ok && wasModified && ABOVE_HIGH.has(effort) &&
+      (attempt.response.status === 400 || attempt.response.status === 422)
+    ) {
+      const steppedBody = structuredClone(body);
+      steppedBody.reasoning_effort = 'high';
+      const steppedAttempt = await callBedrockSmart(steppedBody, headers, FETCH_TIMEOUT_MS);
+      if (steppedAttempt.response.ok) {
+        effortCache.set(body.model || '', 'high');
+        logEntry.effortSteppedDown = 'high';
+        logEntry.reasoningEffort = 'high';
+      }
+      attempt = steppedAttempt;
+    }
+
     // --- Retry dinamico: se il modello ha rifiutato i parametri di
     // reasoning appena aggiunti, ritenta UNA volta senza, invece di
     // bloccare la chat. Questo è il pezzo che ti protegge quando cambi
@@ -1019,6 +1133,7 @@ async function handler(req, res) {
     if (!attempt.response.ok && wasModified) {
       attempt = await callBedrockSmart(originalBody, headers, FETCH_TIMEOUT_MS);
       logEntry.usedFallbackWithoutReasoning = true;
+      logEntry.reasoningEffort = null;
     }
 
     logEntry.url = attempt.url;
