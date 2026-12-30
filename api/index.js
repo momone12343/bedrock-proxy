@@ -183,14 +183,34 @@
 //     in mancanza, si usa l'API key che il client manda nel campo
 //     Authorization (come già succede per Bedrock).
 //
-// 18) deepseek-v4.1-flash: il CLI ufficiale Freepi espone livelli di thinking
-//     fino a "max" e li invia come "reasoning_effort" ai provider
-//     OpenAI-compatibili; quindi per i modelli Freepi qui il massimo è
-//     davvero reasoning_effort: "max" (su Bedrock Mantle il massimo dello
-//     schema resta "high"). Il server Freepi limita l'output a 32.768
-//     token: il minimo forzato per Freepi è 32.768, non 100.000. Se l'API
-//     rifiuta il parametro, il proxy retrocede a "high" e poi senza
+// 18) deepseek-v4.1-flash: la pagina modello di Freepi conferma che supporta
+//     il reasoning con effort regolabile. Il CLI ufficiale Freepi, però, usa
+//     i livelli di thinking di pi e lascia disponibili solo quelli base per i
+//     modelli Freepi (nessun thinkingLevelMap): "max" e "xhigh" NON sono
+//     livelli validi lì, il massimo effettivo è reasoning_effort: "high"
+//     (il default del CLI è "medium"). Prima mandavamo "max": Freepi
+//     rispondeva 200 (accetta il campo) ma il reasoning restava spento —
+//     ecco il "non sta ragionando". Ora per Freepi mandiamo "high"
+//     (su Bedrock Mantle il massimo dello schema resta "high"; Kimi K3 su
+//     Bedrock vuole "max" ed è gestito a parte). Il server Freepi limita
+//     l'output a 32.768 token: il minimo forzato per Freepi è 32.768, non
+//     100.000. Se l'API rifiuta il parametro, il proxy riprova senza
 //     reasoning (solo su 400/422), invece di far fallire la chat.
+//
+//     Per verificare che stia ragionando davvero, il log registra:
+//       - reasoningDetected: il testo del reasoning è arrivato (e in che
+//         campo: reasoning_content, reasoning, reasoning_text, thinking,
+//         reasoning_details...; vedi getReasoningText);
+//       - reasoningTokens: usage.completion_tokens_details.reasoning_tokens
+//         (o usage.reasoning_tokens), quando Freepi lo riporta;
+//       - debugInfo (solo se reasoningDetected è false, visibile in
+//         ?log=json): nomi dei campi della risposta e conteggi token, mai il
+//         contenuto. Serve a capire se Freepi omette il testo del reasoning
+//         (token > 0 ma nessun campo) oppure se il reasoning non parte
+//         proprio (token = 0/assenti). Nota: Janitor AI può non mostrare il
+//         blocco reasoning anche quando il modello ragiona; il log dice la
+//         verità sulla risposta upstream. Con stream:true il reasoning
+//         arriva nei chunk SSE e viene rilevato dal regex in handleRequest.
 //
 // 19) Revisione e bug fix:
 //     a) maxDuration: il vecchio "module.exports.config" NON viene letto
@@ -276,7 +296,7 @@
 //                        la stessa chiave si passa come "?key=...".
 //
 // ESEMPI DI MODELLO (campo "model" in Janitor/SillyTavern):
-//   deepseek-v4.1-flash        -> Freepi, reasoning_effort max
+//   deepseek-v4.1-flash        -> Freepi, reasoning_effort high (massimo Freepi)
 //   freepi/deepseek-v4.1-flash -> Freepi (forzato)
 //   bedrock/deepseek.deepseek-v3 -> Bedrock (forzato)
 //   openai.gpt-5.4             -> Bedrock (Responses API automatica)
@@ -323,6 +343,11 @@ const FREEPI_CHAT_URL = `${FREEPI_BASE_URL}/chat/completions`;
 // Il server Freepi limita l'output a 32.768 token (MAX_OUTPUT_TOKENS lato
 // server): non ha senso chiedere i 100.000 usati per Bedrock.
 const FREEPI_MIN_TOKENS = Number(process.env.FREEPI_MIN_TOKENS) || 32_768;
+// Livello di reasoning mandato a Freepi. Il massimo disponibile per i modelli
+// Freepi nel CLI ufficiale è "high" (pi non espone max/xhigh per Freepi):
+// prima mandavamo "max", che Freepi accetta ma lascia il reasoning spento.
+// Override manuale, se mai servisse: FREEPI_REASONING_EFFORT (es. "medium").
+const FREEPI_REASONING_EFFORT = (process.env.FREEPI_REASONING_EFFORT || 'high').trim() || 'high';
 // Prefissi vendor noti di Bedrock: "openai.gpt-5.4", "xai.grok-4.6", ecc.
 // Un id con uno di questi prefissi va su Bedrock; qualunque altro nome
 // (es. "deepseek-v4.1-flash", "glm-5.3-flash") va su Freepi.
@@ -533,11 +558,11 @@ const REASONING_OVERRIDES = [
   // Kimi K3: reasoning bloccato esplicitamente a "max" (valori Moonshot: low | high | max).
   // Se Bedrock rifiutasse il campo, il retry senza reasoning ricade sul default di K3, che è già "max".
   { match: /moonshotai\.kimi-k3/i, params: { reasoning_effort: 'max' }, minTokens: KIMI_K3_MIN_TOKENS, tokenField: 'max_completion_tokens' },
-  // Freepi / DeepSeek V4.1 Flash: il CLI ufficiale Freepi usa livelli di
-  // thinking fino a "max" e li manda come "reasoning_effort" ai modelli
-  // OpenAI-compatibili. Quindi qui il massimo e' davvero "max" (su Bedrock
-  // Mantle invece il massimo dello schema e' "high").
-  { match: /deepseek-v4\.1/i, params: { reasoning_effort: 'max' }, minTokens: FREEPI_MIN_TOKENS, tokenField: 'max_tokens', freepiOnly: true },
+  // Freepi / DeepSeek V4.1 Flash: supporta il reasoning con effort
+  // regolabile, ma il CLI ufficiale Freepi (pi) lascia disponibili solo i
+  // livelli base per i modelli Freepi: il massimo vale "high" (non "max",
+  // che il server accetta ma lascia il reasoning spento).
+  { match: /deepseek-v4\.1/i, params: { reasoning_effort: FREEPI_REASONING_EFFORT }, minTokens: FREEPI_MIN_TOKENS, tokenField: 'max_tokens', freepiOnly: true },
 ];
 
 // Se true, aggiunge anche una direttiva nel system prompt che spinge il
@@ -599,9 +624,9 @@ function applyMaxThinking(body, provider = 'bedrock') {
     if (override) {
       Object.assign(body, override.params);
     } else if (provider === 'freepi') {
-      // Freepi: il CLI ufficiale espone livelli di thinking fino a "max" e li
-      // manda come reasoning_effort ai modelli OpenAI-compatibili.
-      body.reasoning_effort = 'max';
+      // Freepi: il CLI ufficiale manda reasoning_effort fino a "high" per i
+      // modelli Freepi (max/xhigh non sono livelli disponibili lì).
+      body.reasoning_effort = FREEPI_REASONING_EFFORT;
     } else {
       // Campo unico documentato da AWS per bedrock-mantle Chat Completions,
       // valido "for all Amazon Bedrock models powered by Project Mantle".
@@ -704,16 +729,83 @@ async function pushLog(entry) {
 
 // Legge il testo del reasoning da un messaggio di risposta già parsato
 // (risposta non-stream). Il nome campo standard è "reasoning_content"
-// (così lo restituiscono i vari gateway OpenAI-compatibili per i modelli
-// con reasoning su Mantle), ma per sicurezza controlla anche un paio di
-// forme alternative viste in giro — se un modello nuovo usa un campo
-// diverso, aggiungilo qui.
+// (DeepSeek/OpenAI-compatibili), ma i gateway usano anche "reasoning",
+// "reasoning_text", "thinking" o "reasoning_details" (formato OpenRouter).
+// Restituisce la prima forma non vuota. Aggiungi qui eventuali nuovi campi.
 function getReasoningText(message) {
-  if (!message) return null;
-  if (typeof message.reasoning_content === 'string') return message.reasoning_content;
-  if (typeof message.reasoning === 'string') return message.reasoning;
-  if (message.reasoning && typeof message.reasoning.content === 'string') return message.reasoning.content;
+  if (!message || typeof message !== 'object') return null;
+  const fromValue = (v) => {
+    if (typeof v === 'string') return v.trim() ? v : null;
+    if (Array.isArray(v)) {
+      for (const part of v) {
+        const t = fromValue(part);
+        if (t) return t;
+      }
+      return null;
+    }
+    if (v && typeof v === 'object') {
+      for (const key of ['content', 'text', 'summary', 'reasoning']) {
+        const t = fromValue(v[key]);
+        if (t) return t;
+      }
+    }
+    return null;
+  };
+  for (const field of ['reasoning_content', 'reasoning', 'reasoning_text', 'thinking', 'analysis']) {
+    const t = fromValue(message[field]);
+    if (t) return t;
+  }
+  // OpenRouter: reasoning_details: [{ type: 'reasoning.text', text: '...' }, ...]
+  if (Array.isArray(message.reasoning_details)) {
+    for (const d of message.reasoning_details) {
+      if (!d || typeof d !== 'object') continue;
+      if (typeof d.text === 'string' && d.text.trim()) return d.text;
+      if (typeof d.summary === 'string' && d.summary.trim()) return d.summary;
+      if (d.reasoning && typeof d.reasoning === 'string' && d.reasoning.trim()) return d.reasoning;
+    }
+  }
   return null;
+}
+
+// Token di reasoning riportati da usage (OpenAI / DeepSeek / OpenRouter).
+function getReasoningTokenCount(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const candidates = [
+    usage.completion_tokens_details && usage.completion_tokens_details.reasoning_tokens,
+    usage.output_tokens_details && usage.output_tokens_details.reasoning_tokens,
+    usage.reasoning_tokens,
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'number' && Number.isFinite(c)) return c;
+    if (typeof c === 'string' && c.trim() !== '' && Number.isFinite(Number(c))) return Number(c);
+  }
+  return null;
+}
+
+// Diagnostica leggera per una risposta non-stream di Chat Completions:
+// SOLO nomi dei campi e conteggi token, mai il contenuto della chat.
+// Serve a capire, quando reasoningDetected è false, se Freepi ha prodotto
+// token di reasoning e con che nome di campo li espone.
+function describeChatResponse(data) {
+  const usage = data && typeof data === 'object' ? data.usage : null;
+  const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
+  const message = choice && typeof choice === 'object' ? choice.message : null;
+  const details = usage && typeof usage.completion_tokens_details === 'object' && usage.completion_tokens_details
+    ? usage.completion_tokens_details
+    : null;
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return {
+    topLevelFields: data && typeof data === 'object' ? Object.keys(data).slice(0, 25) : [],
+    choiceFields: choice && typeof choice === 'object' ? Object.keys(choice).slice(0, 25) : [],
+    messageFields: message && typeof message === 'object' ? Object.keys(message).slice(0, 40) : [],
+    finishReason: choice && typeof choice === 'object' ? (choice.finish_reason ?? null) : null,
+    usageFields: usage && typeof usage === 'object' ? Object.keys(usage).slice(0, 30) : [],
+    usageDetailFields: details ? Object.keys(details).slice(0, 30) : [],
+    promptTokens: num(usage && usage.prompt_tokens),
+    completionTokens: num(usage && usage.completion_tokens),
+    totalTokens: num(usage && usage.total_tokens),
+    reasoningTokens: getReasoningTokenCount(usage),
+  };
 }
 
 function escapeHtml(str = '') {
@@ -742,9 +834,10 @@ function renderLogHtml(entries, persistent) {
       e.provider === 'freepi' ? 'Freepi' : (e.provider === 'bedrock' ? 'Bedrock' : 'provider n/d'),
       e.responsesMode ? 'via Responses API' : '',
       e.routeAutoCorrected ? 'route auto-corretta' : '',
-      e.usedReasoningDowngrade ? `reasoning ridotto a ${e.usedReasoningDowngrade}` : '',
       e.usedFallbackWithoutReasoning ? 'retry senza reasoning' : '',
       e.usedOverride ? 'override reasoning' : '',
+      e.reasoningTokens != null ? `token reasoning: ${e.reasoningTokens}` : '',
+      e.reasoningEffort ? `effort: ${e.reasoningEffort}` : '',
       e.note ? escapeHtml(e.note) : '',
       e.debugInfo ? 'diagnostica in ?log=json' : '',
       e.error ? `errore: ${escapeHtml(e.error)}` : '',
@@ -1428,6 +1521,7 @@ async function handler(req, res) {
       stream: Boolean(body.stream),
       reasoningSkipped: !wasModified,
       usedOverride: Boolean(findOverride(model, provider)),
+      reasoningEffort: (wasModified && typeof body.reasoning_effort === 'string') ? body.reasoning_effort : undefined,
       usedFallbackWithoutReasoning: false,
     };
 
@@ -1465,35 +1559,15 @@ async function handler(req, res) {
 
       attempt = await callFreepi(body, fheaders, FETCH_TIMEOUT_MS, clientAbort.signal);
 
-      // Retry dinamico per Freepi: "max" e' il massimo, ma se l'API lo
-      // rifiuta come parametro si scende a "high" e infine si riprova senza
-      // reasoning, invece di far fallire la chat.
+      // Retry dinamico per Freepi: se l'API rifiuta il parametro reasoning
+      // (solo 400/422 o 5xx che lo citano), si riprova senza, invece di far
+      // fallire la chat. Il livello inviato è già il massimo valido ("high").
       if (!attempt.response.ok && wasModified) {
         const status = attempt.response.status;
         const errorText = await attempt.response.clone().text().catch(() => '');
         if (shouldRetryWithoutReasoning(status, errorText)) {
-          let resolved = false;
-          if (body.reasoning_effort && body.reasoning_effort !== 'high') {
-            const highBody = structuredClone(body);
-            highBody.reasoning_effort = 'high';
-            const highAttempt = await callFreepi(highBody, fheaders, FETCH_TIMEOUT_MS, clientAbort.signal);
-            if (highAttempt.response.ok) {
-              attempt = highAttempt;
-              logEntry.usedReasoningDowngrade = 'high';
-              resolved = true;
-            } else {
-              const highErrorText = await highAttempt.response.clone().text().catch(() => '');
-              if (!shouldRetryWithoutReasoning(highAttempt.response.status, highErrorText)) {
-                // Errore non legato ai parametri (auth, rate limit...): inutile insistere.
-                attempt = highAttempt;
-                resolved = true;
-              }
-            }
-          }
-          if (!resolved) {
-            attempt = await callFreepi(originalBody, fheaders, FETCH_TIMEOUT_MS, clientAbort.signal);
-            logEntry.usedFallbackWithoutReasoning = true;
-          }
+          attempt = await callFreepi(originalBody, fheaders, FETCH_TIMEOUT_MS, clientAbort.signal);
+          logEntry.usedFallbackWithoutReasoning = true;
         }
       }
     } else {
@@ -1555,10 +1629,11 @@ async function handler(req, res) {
       // Rilevazione "sta ragionando" in streaming: senza fare il parse
       // completo di ogni evento SSE (costoso e fragile su frammenti a
       // metà), cerca la comparsa del campo "reasoning_content" (o
-      // "reasoning") nel testo grezzo dei chunk e ne accumula un'anteprima,
-      // senza toccare i byte che vengono comunque inoltrati al client invariati.
+      // "reasoning_text"/"reasoning") nel testo grezzo dei chunk e ne
+      // accumula un'anteprima, senza toccare i byte che vengono comunque
+      // inoltrati al client invariati.
       const decoder = new TextDecoder();
-      const reasoningRe = /"(?:reasoning_content|reasoning)"\s*:\s*"((?:\\.|[^"\\])*)"/g;
+      const reasoningRe = /"(?:reasoning_content|reasoning_text|reasoning)"\s*:\s*"((?:\\.|[^"\\])*)"/g;
       let reasoningDetected = false;
       let reasoningPreview = '';
       let logged = false;
@@ -1667,8 +1742,11 @@ async function handler(req, res) {
     const reasoningText = getReasoningText(data?.choices?.[0]?.message);
     logEntry.reasoningDetected = Boolean(reasoningText && reasoningText.trim());
     if (reasoningText) logEntry.reasoningPreview = reasoningText.slice(0, REASONING_PREVIEW_CHARS);
-    if (!logEntry.reasoningDetected && attempt.response._debugInfo) {
-      logEntry.debugInfo = attempt.response._debugInfo;
+    const reasoningTokens = getReasoningTokenCount(data?.usage);
+    if (reasoningTokens != null) logEntry.reasoningTokens = reasoningTokens;
+    if (!logEntry.reasoningDetected) {
+      if (provider === 'freepi') logEntry.debugInfo = describeChatResponse(data);
+      else if (attempt.response._debugInfo) logEntry.debugInfo = attempt.response._debugInfo;
     }
     respondJsonSafely(res, attempt.response.status, data);
     await pushLog(logEntry);
