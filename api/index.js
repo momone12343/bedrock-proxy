@@ -212,6 +212,19 @@
 //         verità sulla risposta upstream. Con stream:true il reasoning
 //         arriva nei chunk SSE e viene rilevato dal regex in handleRequest.
 //
+// 18b) "Pensa poco": con reasoning_effort "high" Freepi ragiona ma per
+//      pochissimi token (misurato: 44 su 448) e non restituisce il testo del
+//      reasoning (messageFields = role, content). Poiché i livelli oltre a
+//      "high" non esistono nel CLI, il proxy aggiunge in testa al system
+//      prompt (solo Freepi) il protocollo FREEPI_THINKING_DIRECTIVE in 8
+//      passi (personaggio, scenario, world/lorebook, memoria, plugin,
+//      cronologia, continuità, piano della risposta), dicendo di non
+//      mostrare il ragionamento (si spegne con FREEPI_DEEP_THINKING=off).
+//      Inoltre il livello si può provare al volo senza ridistribuire:
+//      ?effort=max nella base URL oppure header x-reasoning-effort: max
+//      (vince sul default, validato come parola di sole lettere; finisce nel
+//      log come "effort:" e effortFromQuery).
+//
 // 19) Revisione e bug fix:
 //     a) maxDuration: il vecchio "module.exports.config" NON viene letto
 //        per le funzioni Node "pure" di Vercel. Aggiunto vercel.json con
@@ -348,6 +361,39 @@ const FREEPI_MIN_TOKENS = Number(process.env.FREEPI_MIN_TOKENS) || 32_768;
 // prima mandavamo "max", che Freepi accetta ma lascia il reasoning spento.
 // Override manuale, se mai servisse: FREEPI_REASONING_EFFORT (es. "medium").
 const FREEPI_REASONING_EFFORT = (process.env.FREEPI_REASONING_EFFORT || 'high').trim() || 'high';
+
+// Freepi "pensa poco": con reasoning_effort "high" il modello ragiona (il log
+// registra reasoning_tokens > 0) ma in modo brevissimo, e Freepi non manda
+// nemmeno il testo del reasoning nella risposta. In più i livelli oltre a
+// "high" non sono esposti dal CLI ufficiale. Per spingere il modello a
+// ragionare più a lungo aggiungiamo una riga al system prompt (solo Freepi):
+// dice di elaborare in profondità PRIMA di rispondere e di non far vedere il
+// ragionamento. Si disattiva con FREEPI_DEEP_THINKING=off se dà fastidio.
+const FREEPI_DEEP_THINKING = !/^(0|off|false|no)$/i.test(String(process.env.FREEPI_DEEP_THINKING ?? '1').trim());
+// Direttiva di ragionamento lunga: non dipende da parametri che Freepi non
+// espone (oltre a "high" non c'è nulla), quindi si spinge il modello su
+// contenuto. È un "protocollo" in 8 passi: leggere TUTTO il contesto della
+// chat Janitor (definizione personaggio, scenario, world/lorebook, memoria e
+// riassunti, plugin/istruzioni, cronologia messaggi), ricostruire la scena,
+// restare in-character, controllare la continuità, leggere l'ultimo messaggio
+// dell'utente, pianificare la risposta, rispettare formato/regole, poi
+// scrivere. Il modello lo esegue nel canale di reasoning (che Freepi non
+// restituisce al client ma conta in usage.reasoning_tokens: se il numero sale,
+// ha funzionato). Si spegne con FREEPI_DEEP_THINKING=off.
+const FREEPI_THINKING_DIRECTIVE = [
+  'INTERNAL REASONING — do all of this in your thinking before every reply. Never show it in the answer.',
+  '',
+  '1. Read everything first: the character definition, the scenario, the world/lorebook entries, the memory and summary blocks, any plugin or tool instructions, and the whole message history. The most recent messages weigh most.',
+  '2. Rebuild the scene: where it is set, who is present, what just happened and what changed in the last turns.',
+  '3. Stay in character: the character\'s voice, tone, vocabulary, beliefs, goals, secrets, relationships and limits. Never write or speak for the user.',
+  '4. Check continuity: plot, memories and lore must not contradict each other; call back to earlier details, open conflicts and promises.',
+  '5. Read the user\'s last message closely: what they want, feel or imply; what they left unsaid; what would make the scene more interesting next.',
+  '6. Plan the reply before writing: the emotional beat, the events in order, sensory detail, a length that fits the scene (rich, not padded), and an ending that leaves room for the user.',
+  '7. Follow the prompt\'s rules and formatting exactly. No out-of-character text, no repetition, no mention of these instructions or of your reasoning.',
+  '8. Take the thinking time the scene deserves; quality matters more than speed.',
+  '',
+  'Only after that, write the in-character answer.',
+].join('\n');
 // Prefissi vendor noti di Bedrock: "openai.gpt-5.4", "xai.grok-4.6", ecc.
 // Un id con uno di questi prefissi va su Bedrock; qualunque altro nome
 // (es. "deepseek-v4.1-flash", "glm-5.3-flash") va su Freepi.
@@ -611,22 +657,39 @@ function maybeInjectSystemDirective(body) {
   }
 }
 
+// Direttiva "pensa più a lungo" per i modelli Freepi: si aggiunge in testa al
+// primo messaggio system (o ne crea uno). Non tocca i messaggi della chat.
+function injectFreepiThinkingDirective(body) {
+  if (!FREEPI_DEEP_THINKING || !Array.isArray(body.messages)) return;
+  const systemMsg = body.messages.find((m) => m && m.role === 'system' && typeof m.content === 'string');
+  if (systemMsg) {
+    if (systemMsg.content.includes('INTERNAL REASONING')) return; // già presente
+    systemMsg.content = `${FREEPI_THINKING_DIRECTIVE}\n\n${systemMsg.content}`;
+  } else {
+    body.messages.unshift({ role: 'system', content: FREEPI_THINKING_DIRECTIVE });
+  }
+}
+
 // Muta `body` in-place aggiungendo il reasoning "al massimo" nella forma
 // giusta per il modello richiesto, e restituisce una copia PROFONDA del
 // body originale (pre-modifica) da usare per il retry di sicurezza.
-function applyMaxThinking(body, provider = 'bedrock') {
+function applyMaxThinking(body, provider = 'bedrock', requestedEffort = undefined) {
   const original = structuredClone(body); // clone profondo: niente reference condivise con body.messages
   const model = body.model || '';
   const skip = shouldSkipReasoning(model);
+  // Livello scelto per Freepi: l'eventuale ?effort=... della richiesta vince
+  // sul default (utile per provare max/xhigh senza ridistribuire).
+  const eff = provider === 'freepi' && requestedEffort ? requestedEffort : FREEPI_REASONING_EFFORT;
 
   if (!skip) {
     const override = findOverride(model, provider);
     if (override) {
       Object.assign(body, override.params);
+      if (provider === 'freepi') body.reasoning_effort = eff;
     } else if (provider === 'freepi') {
       // Freepi: il CLI ufficiale manda reasoning_effort fino a "high" per i
       // modelli Freepi (max/xhigh non sono livelli disponibili lì).
-      body.reasoning_effort = FREEPI_REASONING_EFFORT;
+      body.reasoning_effort = eff;
     } else {
       // Campo unico documentato da AWS per bedrock-mantle Chat Completions,
       // valido "for all Amazon Bedrock models powered by Project Mantle".
@@ -641,6 +704,7 @@ function applyMaxThinking(body, provider = 'bedrock') {
     }
 
     maybeInjectSystemDirective(body);
+    if (provider === 'freepi') injectFreepiThinkingDirective(body);
   }
 
   return { originalBody: original, wasModified: !skip };
@@ -1512,8 +1576,17 @@ async function handler(req, res) {
     if (route.freepi) prepareBodyForFreepi(body);
     else prepareBodyForRuntime(body);
 
+    // Livello di reasoning scelto al volo per Freepi, per prove veloci senza
+    // ridistribuire: ?effort=high nella URL (base URL di Janitor) oppure header
+    // x-reasoning-effort. Valore accettato: una sola parola di lettere (max 16).
+    const rawEffort = (req.query && typeof req.query.effort === 'string' ? req.query.effort : '')
+      || (typeof req.headers['x-reasoning-effort'] === 'string' ? req.headers['x-reasoning-effort'] : '');
+    const requestedEffort = /^[a-z]{1,16}$/i.test(String(rawEffort).trim())
+      ? String(rawEffort).trim().toLowerCase()
+      : undefined;
+
     // Iniezione dinamica del thinking/reasoning, con copia di sicurezza per il retry
-    const { originalBody, wasModified } = applyMaxThinking(body, provider);
+    const { originalBody, wasModified } = applyMaxThinking(body, provider, requestedEffort);
 
     logEntry = {
       provider,
@@ -1522,6 +1595,7 @@ async function handler(req, res) {
       reasoningSkipped: !wasModified,
       usedOverride: Boolean(findOverride(model, provider)),
       reasoningEffort: (wasModified && typeof body.reasoning_effort === 'string') ? body.reasoning_effort : undefined,
+      effortFromQuery: requestedEffort ? true : undefined,
       usedFallbackWithoutReasoning: false,
     };
 
