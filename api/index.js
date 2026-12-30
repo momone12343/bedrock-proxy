@@ -1,5 +1,6 @@
 // ============================================================================
-// Proxy Vercel per Amazon Bedrock (endpoint bedrock-mantle) -> Janitor AI / SillyTavern
+// Proxy Vercel per Amazon Bedrock (bedrock-mantle / bedrock-runtime) + Freepi
+// Inference API -> Janitor AI / SillyTavern (formato OpenAI Chat Completions)
 // ============================================================================
 //
 // COSA CAMBIA RISPETTO ALLA VERSIONE PRECEDENTE
@@ -87,8 +88,8 @@
 //     è un problema di prefisso o di regione. Tutta la famiglia OpenAI
 //     "frontier" da GPT-5.4 in su (gpt-5.4, gpt-5.5, gpt-5.6-sol/terra/
 //     luna) su Bedrock Mantle non parla affatto Chat Completions, solo la
-//     Responses API (path /openai/v1/responses, formato diverso:
-//     "messages" diventa "input", "reasoning_effort" diventa un oggetto
+//     Responses API (path /openai/v1/responses, formato diverso: "messages"
+//     diventa "input", "reasoning_effort" diventa un oggetto
 //     {reasoning:{effort:...}}, la risposta usa "output" invece di
 //     "choices"). gpt-5.4 e gpt-5.5 erano già in OPENAI_PREFIX_MODELS ma
 //     quella era la correzione sbagliata: il prefisso da solo non basta,
@@ -169,6 +170,86 @@
 //     La soglia minima di token è più bassa di 100.000 perché il limite di
 //     output di K3 su Bedrock non è documentato (vedi KIMI_K3_MIN_TOKENS).
 //
+// 17) AGGIUNTA FREEPI: il proxy parla anche con la Freepi Inference API
+//     (base https://inference.freepi.ai/v1, compatibile OpenAI Chat
+//     Completions). In Janitor/SillyTavern scrivi il modello ESATTAMENTE
+//     come su Freepi, es. "deepseek-v4.1-flash": nessun prefisso speciale.
+//     Regola di routing: un id con prefisso vendor Bedrock noto
+//     ("openai.gpt-5.4", "xai.grok-4.6", "google.gemma-4-31b", ...) va su
+//     Bedrock; qualsiasi altro nome va su Freepi. Per forzare:
+//     "freepi/<id>" oppure "bedrock/<id>". Vengono accettati anche
+//     "/model <id>" e "/modello <id>" (se l'app lascia passare il comando
+//     così com'è). La chiave Freepi si mette in FREEPI_API_KEY su Vercel;
+//     in mancanza, si usa l'API key che il client manda nel campo
+//     Authorization (come già succede per Bedrock).
+//
+// 18) deepseek-v4.1-flash: il CLI ufficiale Freepi espone livelli di thinking
+//     fino a "max" e li invia come "reasoning_effort" ai provider
+//     OpenAI-compatibili; quindi per i modelli Freepi qui il massimo è
+//     davvero reasoning_effort: "max" (su Bedrock Mantle il massimo dello
+//     schema resta "high"). Il server Freepi limita l'output a 32.768
+//     token: il minimo forzato per Freepi è 32.768, non 100.000. Se l'API
+//     rifiuta il parametro, il proxy retrocede a "high" e poi senza
+//     reasoning (solo su 400/422), invece di far fallire la chat.
+//
+// 19) Revisione e bug fix:
+//     a) maxDuration: il vecchio "module.exports.config" NON viene letto
+//        per le funzioni Node "pure" di Vercel. Aggiunto vercel.json con
+//        {"functions":{"api/index.js":{"maxDuration":300}}}: senza quello
+//        il timeout reale restava il default (10s Hobby). "config" resta
+//        esportato per compatibilità ma da solo non basta.
+//     b) client disconnect: ascoltava req "close", che in Node 16+ scatta
+//        appena finito di leggere il body (quindi prima della risposta) e
+//        cancellava lo stream all'istante. Ora si ascolta res "close" con
+//        writableEnded=false, e si annulla davvero la chiamata upstream.
+//     c) timeout: prima veniva cancellato appena arrivavano gli header,
+//        quindi uno stream bloccato restava appeso fino al kill di Vercel.
+//        Ora c'è un timeout di INATTIVITÀ per ogni read (si azzera a ogni
+//        chunk) e un timeout per la lettura del body non-stream.
+//     d) errore a metà stream: prima il catch tentava res.status().json()
+//        dopo che gli header 200 erano già stati mandati (ERR_HTTP_HEADERS_SENT).
+//        Ora si chiude lo stream SSE con un evento d'errore + [DONE].
+//     e) retry senza reasoning: prima scattava su QUALSIASI errore (anche
+//        401/429/contesto troppo lungo), raddoppiando inutilmente la
+//        chiamata. Ora solo su 400/422 (o 5xx che citano esplicitamente il
+//        reasoning).
+//     f) header: non vengono più inoltrati cookie, x-proxy-key, origin,
+//        referer, header x-forwarded-*; niente accept-encoding (così i byte
+//        SSE arrivano non compressi e possono essere inoltrati così come
+//        sono). Le chiavi lato server non trapelano al client.
+//     g) il prefisso "/model" e i nomi modello vengono normalizzati (trim,
+//        case-insensitive per il routing) senza alterare l'id inviato a
+//        Bedrock/Freepi.
+//     h) auto-correzione di routing: ora itera (fino a 4 tentativi) invece
+//        di correggere UNA sola dimensione; quindi modelli che richiedono
+//        insieme regione + prefisso + Responses API vengono instradati
+//        correttamente anche se non sono in lista (era il limite noto del
+//        punto 15).
+//     i) rilevamento Responses-only: aggiunto anche il sintomo
+//        "'max_tokens' is not supported with this model" (Gemma 4 e simili).
+//     j) traduzione Responses API più robusta: content multimodale
+//        (text→input_text/output_text, image_url→input_image), usage
+//        convertito in formato Chat (prompt/completion/total_tokens),
+//        finish_reason "length" quando la risposta è incompleta per
+//        max_output_tokens, reasoning estratto anche da summary/content
+//        array, fallback sul testo finale in response.completed se il
+//        gateway non manda i delta, temperature/top_p rimossi per i
+//        modelli reasoning-only quando il reasoning è attivo, max_completion_tokens
+//        mappato su max_output_tokens.
+//     k) stream: backpressure su res.write (attende "drain" se il client è
+//        lento), log finale garantito una sola volta, chiusura pulita del
+//        reader upstream.
+//     l) body: gestiti Buffer, JSON non valido (400 invece di 500),
+//        model mancante (400 con esempio), array al posto di oggetto.
+//     m) il log (?log) mostra il provider (Bedrock/Freepi), l'eventuale
+//        downgrade del reasoning, note di disconnessione e diagnostica.
+//     n) il servizio di inferenza Freepi standalone è in dismissione
+//        (avviso ufficiale: sunset imminente, rate limit più stretti;
+//        alternative: CLI `npx free-pi-cli@latest` o Freepi Desktop).
+//        Inoltre l'API richiede un consenso esplicito al primo turno
+//        ("Reply I agree to continue"): il proxy NON lo invia al posto tuo,
+//        va fatto una volta con un client/chiamata diretta. Vedi README.md.
+//
 // CONFIGURAZIONE (tutta opzionale, su Vercel > Project > Settings >
 // Environment Variables — se non le imposti il proxy si comporta come la
 // versione base, nessuna rottura):
@@ -176,14 +257,30 @@
 //                        di quella mandata da Janitor (così in Janitor puoi
 //                        mettere un valore a caso e tenere la chiave vera
 //                        solo su Vercel).
+//   FREEPI_API_KEY    -> chiave della Freepi Inference API. Se impostata,
+//                        viene usata per i modelli Freepi al posto di quella
+//                        mandata dal client. Consigliata: così in Janitor/
+//                        SillyTavern puoi mettere un valore qualsiasi.
+//   FREEPI_BASE_URL   -> default https://inference.freepi.ai/v1 (cambiala
+//                        solo se Freepi cambia dominio).
+//   FREEPI_MIN_TOKENS -> default 32768 (tetto output lato server Freepi).
+//   BEDROCK_RUNTIME_REGION, KIMI_K3_PROFILE, KIMI_K3_MIN_TOKENS -> opzioni
+//                        per Kimi K3 (default: us-east-1, global, 32768).
 //   PROXY_ACCESS_KEY  -> se impostata, il proxy accetta solo richieste che
 //                        includono l'header "x-proxy-key" con questo
 //                        valore. Protegge dal caso (comune) in cui qualcuno
 //                        trovi l'URL del tuo proxy Vercel e lo usi a tue
-//                        spese sul tuo account AWS. Se è impostata, protegge
-//                        anche la pagina di log qui sotto: in browser non
-//                        puoi mandare header custom, quindi lì la stessa
-//                        chiave si passa come "?key=...".
+//                        spese sul tuo account AWS/Freepi. Se è impostata,
+//                        protegge anche la pagina di log qui sotto: in
+//                        browser non puoi mandare header custom, quindi lì
+//                        la stessa chiave si passa come "?key=...".
+//
+// ESEMPI DI MODELLO (campo "model" in Janitor/SillyTavern):
+//   deepseek-v4.1-flash        -> Freepi, reasoning_effort max
+//   freepi/deepseek-v4.1-flash -> Freepi (forzato)
+//   bedrock/deepseek.deepseek-v3 -> Bedrock (forzato)
+//   openai.gpt-5.4             -> Bedrock (Responses API automatica)
+//   moonshotai.kimi-k3         -> Bedrock bedrock-runtime (reasoning max)
 //
 // COME VEDERE IL LOG:
 //   https://<tuo-progetto>.vercel.app/api/<nome-file>?log        (tabella HTML)
@@ -196,6 +293,9 @@ const config = {
   // 300s = default E massimo sul piano Hobby (con Fluid Compute, attivo di
   // default sui progetti nuovi). Su Pro/Enterprise si può salire fino a
   // 800s senza altro, o fino a 1800s (beta) con configurazione aggiuntiva.
+  // NOTA: per le funzioni Node "pure" di Vercel questo export NON viene
+  // letto; il valore che conta davvero è in vercel.json (functions ->
+  // api/index.js -> maxDuration). Qui resta per compatibilità/documentazione.
   maxDuration: 300,
 };
 
@@ -213,6 +313,63 @@ function isRuntimeModel(model = '') {
   return KIMI_K3_RE.test(model);
 }
 
+// --- Freepi Inference API (OpenAI Chat Completions compatibile) -----------
+// In Janitor/SillyTavern basta scrivere il nome del modello COME SU FREEPI,
+// es. "deepseek-v4.1-flash" (oppure "freepi/deepseek-v4.1-flash" per forzare).
+// La chiave puo' stare in FREEPI_API_KEY su Vercel, altrimenti si usa quella
+// mandata dal client (campo API key di Janitor/SillyTavern).
+const FREEPI_BASE_URL = (process.env.FREEPI_BASE_URL || 'https://inference.freepi.ai/v1').replace(/\/+$/, '');
+const FREEPI_CHAT_URL = `${FREEPI_BASE_URL}/chat/completions`;
+// Il server Freepi limita l'output a 32.768 token (MAX_OUTPUT_TOKENS lato
+// server): non ha senso chiedere i 100.000 usati per Bedrock.
+const FREEPI_MIN_TOKENS = Number(process.env.FREEPI_MIN_TOKENS) || 32_768;
+// Prefissi vendor noti di Bedrock: "openai.gpt-5.4", "xai.grok-4.6", ecc.
+// Un id con uno di questi prefissi va su Bedrock; qualunque altro nome
+// (es. "deepseek-v4.1-flash", "glm-5.3-flash") va su Freepi.
+const BEDROCK_VENDOR_PREFIXES = new Set([
+  'amazon', 'anthropic', 'meta', 'mistral', 'cohere', 'ai21', 'qwen', 'minimax',
+  'writer', 'deepseek', 'moonshotai', 'xai', 'openai', 'google', 'nvidia',
+  'stability', 'luma', 'twelvelabs', 'zai', 'particle', 'twelve', 'bytedance',
+  'alibaba', 'stabilityai',
+]);
+
+// Interpreta il campo "model": nome nudo come su Freepi, ma accetta anche
+// "freepi/<id>", "bedrock/<id>" e "/model <id>" (se l'app lascia passare il
+// comando /model di Freepi cosi' com'e').
+function parseModelField(raw) {
+  let s = String(raw == null ? '' : raw).trim();
+  let forced = null;
+  const cmd = /^\/(?:model|modello)\b[\s:=]*/i.exec(s);
+  if (cmd) s = s.slice(cmd[0].length).trim();
+  const pref = /^(freepi|fp|bedrock)\s*[/:]\s*(.+)$/i.exec(s);
+  if (pref) {
+    forced = pref[1].toLowerCase() === 'bedrock' ? 'bedrock' : 'freepi';
+    s = pref[2].trim();
+  }
+  // Tolleranza se qualcuno copia l'esempio con le parentesi: "/model (id)".
+  const paren = /^\((.+)\)$/.exec(s);
+  if (paren) s = paren[1].trim();
+  return { model: s, forced };
+}
+
+function isBedrockModelId(model) {
+  const id = String(model);
+  if (!id.includes('.')) return false;
+  return BEDROCK_VENDOR_PREFIXES.has(id.split('.')[0].toLowerCase());
+}
+
+function classifyModel(raw) {
+  const { model, forced } = parseModelField(raw);
+  let freepi;
+  if (forced === 'freepi') freepi = true;
+  else if (forced === 'bedrock') freepi = false;
+  else if (isRuntimeModel(model)) freepi = false;
+  else freepi = !isBedrockModelId(model);
+  return { model, freepi };
+}
+
+
+
 // "moonshotai.kimi-k3" -> "global.moonshotai.kimi-k3" (inference profile
 // obbligatorio). Se Janitor manda già us./global. lo lascia com'è.
 function normalizeModelId(model = '') {
@@ -227,15 +384,24 @@ function bedrockRuntimeUrl(region) {
   return `https://bedrock-runtime.${region}.amazonaws.com/openai/v1/chat/completions`;
 }
 
-// Adatta il body ai modelli runtime PRIMA della copia di sicurezza per il
+// Adatta il body ai modelli Bedrock PRIMA della copia di sicurezza per il
 // retry, così anche il retry parte già corretto. Muta body in-place.
 function prepareBodyForRuntime(body) {
-  if (!isRuntimeModel(body.model)) return;
-  body.model = normalizeModelId(body.model);
-  if (body.max_tokens != null && body.max_completion_tokens == null) {
-    body.max_completion_tokens = body.max_tokens;
+  if (isRuntimeModel(body.model)) {
+    body.model = normalizeModelId(body.model);
+    if (body.max_tokens != null && body.max_completion_tokens == null) {
+      body.max_completion_tokens = body.max_tokens;
+    }
+    delete body.max_tokens;
+    return;
   }
-  delete body.max_tokens;
+  // Mantle (Chat Completions e Responses) usa max_tokens / max_output_tokens,
+  // non max_completion_tokens: se il client manda solo quello, lo rinominiamo
+  // (prima restava e poteva essere rifiutato come parametro sconosciuto).
+  if (body.max_completion_tokens != null && body.max_tokens == null) {
+    body.max_tokens = body.max_completion_tokens;
+  }
+  delete body.max_completion_tokens;
 }
 
 // Alcuni modelli su Mantle vogliono il path "/openai/v1/..." invece del
@@ -330,7 +496,22 @@ function isPrefixRoutingError(errorText = '') {
   return /is not enabled for this account/i.test(errorText);
 }
 function isResponsesOnlyError(errorText = '') {
-  return /does(?:n't| not)\s*support the ['"][^'"]*\/chat\/completions['"]?\s*API/i.test(errorText);
+  return /does(?:n't| not)\s*support the ['"][^'"]*\/chat\/completions['"]?\s*API/i.test(errorText)
+    // Sintomo Gemma 4 / altri modelli: non rifiutano l'endpoint ma il
+    // parametro max_tokens (su Mantle quei modelli vanno via Responses API).
+    || /['"]?max_(?:completion_)?tokens['"]?\s+is not supported with this model/i.test(errorText);
+}
+
+// Il retry "senza reasoning" deve scattare solo quando la richiesta e' stata
+// rifiutata per un problema di parametri (400/422), non per auth, rate limit,
+// contesto troppo lungo, ecc. — altrimenti si raddoppia inutilmente la
+// chiamata (e si aspetta due volte) senza nessuna possibilita' di successo.
+function shouldRetryWithoutReasoning(status, errorText = '') {
+  if (status === 400 || status === 422) return true;
+  // Alcuni errori 5xx di Bedrock sono causati da un parametro reasoning non
+  // supportato dal modello: in quel caso vale la pena riprovare senza.
+  if (status >= 500 && /reasoning|thinking|effort/i.test(errorText)) return true;
+  return false;
 }
 
 // Modelli per cui NON ha senso forzare il reasoning (classificatori/guardrail,
@@ -352,6 +533,11 @@ const REASONING_OVERRIDES = [
   // Kimi K3: reasoning bloccato esplicitamente a "max" (valori Moonshot: low | high | max).
   // Se Bedrock rifiutasse il campo, il retry senza reasoning ricade sul default di K3, che è già "max".
   { match: /moonshotai\.kimi-k3/i, params: { reasoning_effort: 'max' }, minTokens: KIMI_K3_MIN_TOKENS, tokenField: 'max_completion_tokens' },
+  // Freepi / DeepSeek V4.1 Flash: il CLI ufficiale Freepi usa livelli di
+  // thinking fino a "max" e li manda come "reasoning_effort" ai modelli
+  // OpenAI-compatibili. Quindi qui il massimo e' davvero "max" (su Bedrock
+  // Mantle invece il massimo dello schema e' "high").
+  { match: /deepseek-v4\.1/i, params: { reasoning_effort: 'max' }, minTokens: FREEPI_MIN_TOKENS, tokenField: 'max_tokens', freepiOnly: true },
 ];
 
 // Se true, aggiunge anche una direttiva nel system prompt che spinge il
@@ -368,8 +554,26 @@ function shouldSkipReasoning(model = '') {
   return NO_REASONING_PATTERNS.some((re) => re.test(model));
 }
 
-function findOverride(model = '') {
-  return REASONING_OVERRIDES.find((o) => o.match.test(model));
+function findOverride(model = '', provider = 'bedrock') {
+  return REASONING_OVERRIDES.find((o) => o.match.test(model) && (!o.freepiOnly || provider === 'freepi'));
+}
+
+// Adatta il body per Freepi PRIMA della copia di sicurezza per il retry.
+// Muta body in-place. Accetta "developer" (lo standard OpenAI nuovo) e lo
+// converte in "system", che e' quello che i modelli DeepSeek capiscono.
+function prepareBodyForFreepi(body) {
+  if (Array.isArray(body.messages)) {
+    for (const msg of body.messages) {
+      if (msg && msg.role === 'developer') msg.role = 'system';
+    }
+  }
+  // Freepi/DeepSeek usa max_tokens; se l'app manda solo max_completion_tokens
+  // lo rinomina, cosi' il controllo del minimo token sotto lavora sempre
+  // sullo stesso campo.
+  if (body.max_completion_tokens != null && body.max_tokens == null) {
+    body.max_tokens = body.max_completion_tokens;
+  }
+  delete body.max_completion_tokens;
 }
 
 function maybeInjectSystemDirective(body) {
@@ -385,15 +589,19 @@ function maybeInjectSystemDirective(body) {
 // Muta `body` in-place aggiungendo il reasoning "al massimo" nella forma
 // giusta per il modello richiesto, e restituisce una copia PROFONDA del
 // body originale (pre-modifica) da usare per il retry di sicurezza.
-function applyMaxThinking(body) {
+function applyMaxThinking(body, provider = 'bedrock') {
   const original = structuredClone(body); // clone profondo: niente reference condivise con body.messages
   const model = body.model || '';
   const skip = shouldSkipReasoning(model);
 
   if (!skip) {
-    const override = findOverride(model);
+    const override = findOverride(model, provider);
     if (override) {
       Object.assign(body, override.params);
+    } else if (provider === 'freepi') {
+      // Freepi: il CLI ufficiale espone livelli di thinking fino a "max" e li
+      // manda come reasoning_effort ai modelli OpenAI-compatibili.
+      body.reasoning_effort = 'max';
     } else {
       // Campo unico documentato da AWS per bedrock-mantle Chat Completions,
       // valido "for all Amazon Bedrock models powered by Project Mantle".
@@ -401,7 +609,8 @@ function applyMaxThinking(body) {
     }
 
     const tokenField = (override && override.tokenField) || 'max_tokens';
-    const minTokens = (override && override.minTokens) || MIN_MAX_TOKENS_WITH_REASONING;
+    const minTokens = (override && override.minTokens)
+      || (provider === 'freepi' ? FREEPI_MIN_TOKENS : MIN_MAX_TOKENS_WITH_REASONING);
     if (!body[tokenField] || body[tokenField] < minTokens) {
       body[tokenField] = minTokens;
     }
@@ -530,10 +739,13 @@ function renderLogHtml(entries, persistent) {
       ? `<details><summary>anteprima ragionamento</summary><pre>${escapeHtml(e.reasoningPreview)}</pre></details>`
       : '';
     const note = [
+      e.provider === 'freepi' ? 'Freepi' : (e.provider === 'bedrock' ? 'Bedrock' : 'provider n/d'),
       e.responsesMode ? 'via Responses API' : '',
       e.routeAutoCorrected ? 'route auto-corretta' : '',
+      e.usedReasoningDowngrade ? `reasoning ridotto a ${e.usedReasoningDowngrade}` : '',
       e.usedFallbackWithoutReasoning ? 'retry senza reasoning' : '',
       e.usedOverride ? 'override reasoning' : '',
+      e.note ? escapeHtml(e.note) : '',
       e.debugInfo ? 'diagnostica in ?log=json' : '',
       e.error ? `errore: ${escapeHtml(e.error)}` : '',
     ].filter(Boolean).join(' · ');
@@ -553,7 +765,7 @@ function renderLogHtml(entries, persistent) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Log proxy Bedrock</title>
+<title>Log proxy Bedrock + Freepi</title>
 <meta http-equiv="refresh" content="15">
 <style>
   body { background:#111; color:#eee; font-family:-apple-system,Segoe UI,Roboto,sans-serif; margin:0; padding:16px; }
@@ -573,7 +785,7 @@ function renderLogHtml(entries, persistent) {
 </style>
 </head>
 <body>
-<h1>Log chiamate proxy Bedrock</h1>
+<h1>Log chiamate proxy Bedrock + Freepi</h1>
 <p class="sub">${entries.length} richiest${entries.length === 1 ? 'a' : 'e'} · ${persistent ? '<span class="tag tag-green">storico persistente (Redis)</span>' : '<span class="tag tag-grey">solo memoria di questa istanza</span>'} · si aggiorna da sola ogni 15s · <a href="?log=json" style="color:#7aa2f7">vedi JSON</a></p>
 <table>
 <tr><th>Ora</th><th>Modello</th><th>Reasoning</th><th>Sta ragionando?</th><th>Stato</th><th>URL</th><th>Note</th></tr>
@@ -613,9 +825,19 @@ async function handleStatusOrLog(req, res) {
   return res.status(200).send(renderLogHtml(entries, usingPersistent));
 }
 
-async function fetchBedrock(body, headers, url, timeoutMs) {
+// POST JSON con timeout "fino agli header" + possibilita' di annullare la
+// richiesta quando il client si disconnette (signal esterno). Il timeout NON
+// copre la lettura dello stream: per quella c'e' un timeout di inattivita'
+// nel ciclo di lettura (idleRead), altrimenti un upstream che manda gli
+// header e poi si blocca resterebbe appeso fino al kill di Vercel.
+async function postJson(url, body, headers, timeoutMs, signal) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   try {
     return await fetch(url, {
       method: 'POST',
@@ -625,7 +847,58 @@ async function fetchBedrock(body, headers, url, timeoutMs) {
     });
   } finally {
     clearTimeout(timeout);
+    if (signal) signal.removeEventListener('abort', onExternalAbort);
   }
+}
+
+// fetchBedrock e' rimasto come alias per compatibilita' con il resto del file
+// (stessa firma, con in piu' il signal opzionale).
+function fetchBedrock(body, headers, url, timeoutMs, signal) {
+  return postJson(url, body, headers, timeoutMs, signal);
+}
+
+// Esegue una promise con timeout; usata per leggere il body delle risposte
+// non-stream (header gia' arrivati, body che potrebbe bloccarsi).
+function withTimeout(promise, ms, message) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(Object.assign(new Error(message || 'Timeout inattivo nella lettura della risposta upstream.'), { code: 'UPSTREAM_IDLE_TIMEOUT' }));
+    }, ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+// Unico punto di lettura dello stream upstream, con timeout di INATTIVITA'
+// (si azzera a ogni chunk ricevuto: un reasoning lungo che continua a
+// produrre eventi non viene interrotto, uno stream davvero bloccato si').
+function idleRead(reader, ms) {
+  return withTimeout(reader.read(), ms, 'Timeout inattivo: lo stream upstream non manda dati.');
+}
+
+// Header per Freepi: solo il minimo indispensabile, niente cookie/header del
+// client (a parte l'Authorization se la chiave non e' su Vercel).
+function freepiHeaders(req, stream) {
+  const key = envApiKey('FREEPI_API_KEY') || bearerFromRequest(req);
+  if (!key) return null;
+  return {
+    'content-type': 'application/json',
+    authorization: `Bearer ${key}`,
+    accept: stream ? 'text/event-stream' : 'application/json',
+  };
+}
+
+function envApiKey(name) {
+  const raw = String(process.env[name] || '').trim();
+  return raw.replace(/^Bearer\s+/i, '');
+}
+
+function bearerFromRequest(req) {
+  const auth = req.headers && req.headers.authorization;
+  if (typeof auth === 'string' && auth.trim()) return auth.trim().replace(/^Bearer\s+/i, '');
+  const alt = req.headers && (req.headers['x-api-key'] || req.headers['x-freepi-key']);
+  if (typeof alt === 'string' && alt.trim()) return alt.trim();
+  return '';
 }
 
 // ============================================================================
@@ -638,17 +911,55 @@ async function fetchBedrock(body, headers, url, timeoutMs) {
 
 // body Chat Completions (messages, reasoning_effort, max_tokens, ...) ->
 // body Responses API (input, reasoning.effort, max_output_tokens, ...).
+// Converte il content di un messaggio Chat Completions nel formato accettato
+// dall'input della Responses API. Il testo semplice resta una stringa;
+// gli array (multimodale) vanno rimappati: i tipi Chat "text"/"image_url"
+// NON sono validi nella Responses API, che vuole "input_text"/"input_image"
+// (per l'utente) e "output_text" (per l'assistente).
+function toResponsesContent(role, content) {
+  if (typeof content === 'string' || content == null) return content == null ? '' : content;
+  if (!Array.isArray(content)) return content;
+  const textType = role === 'assistant' ? 'output_text' : 'input_text';
+  return content.map((part) => {
+    if (typeof part === 'string') return { type: textType, text: part };
+    if (!part || typeof part !== 'object') return part;
+    if (part.type === 'text' || part.type === 'input_text' || part.type === 'output_text') {
+      return { type: textType, text: typeof part.text === 'string' ? part.text : '' };
+    }
+    if (part.type === 'image_url') {
+      const url = typeof part.image_url === 'string' ? part.image_url : part.image_url && part.image_url.url;
+      return url ? { type: 'input_image', image_url: url } : part;
+    }
+    return part; // tipi già in formato Responses (input_image, input_file, ...)
+  });
+}
+
 function toResponsesRequestBody(chatBody) {
-  const responsesBody = {
-    model: chatBody.model,
-    input: (chatBody.messages || []).map((m) => ({ role: m.role, content: m.content })),
-  };
+  const input = (chatBody.messages || []).map((m) => {
+    let role = m.role;
+    if (role === 'developer') role = 'system'; // più compatibile lato Bedrock
+    const item = { role, content: toResponsesContent(role, m.content) };
+    // I messaggi con tool_call_id non hanno un equivalente diretto qui (il
+    // proxy non traduce tools/tool_calls): si passano solo role+content.
+    return item;
+  });
+
+  const responsesBody = { model: chatBody.model, input };
 
   if (chatBody.stream) responsesBody.stream = true;
   if (chatBody.reasoning_effort) responsesBody.reasoning = { effort: chatBody.reasoning_effort };
   if (typeof chatBody.max_tokens === 'number') responsesBody.max_output_tokens = chatBody.max_tokens;
+  if (typeof chatBody.max_completion_tokens === 'number') responsesBody.max_output_tokens = chatBody.max_completion_tokens;
   if (typeof chatBody.temperature === 'number') responsesBody.temperature = chatBody.temperature;
   if (typeof chatBody.top_p === 'number') responsesBody.top_p = chatBody.top_p;
+
+  // I modelli reasoning-only (GPT-5, o-series) sulla Responses API rifiutano
+  // temperature/top_p diversi dal default quando il reasoning è attivo:
+  // meglio non mandarli che far fallire la richiesta con un 400.
+  if (responsesBody.reasoning && /gpt-5|(^|[.\/-])o[1-9]/i.test(String(chatBody.model || ''))) {
+    delete responsesBody.temperature;
+    delete responsesBody.top_p;
+  }
 
   return responsesBody;
 }
@@ -669,6 +980,31 @@ function describeItems(items) {
   }));
 }
 
+function mapResponsesFinishReason(responsesJson) {
+  if (responsesJson && responsesJson.status === 'incomplete') {
+    const reason = responsesJson.incomplete_details && responsesJson.incomplete_details.reason;
+    return reason === 'content_filter' ? 'content_filter' : 'length';
+  }
+  return 'stop';
+}
+
+// Traduce l'usage della Responses API (input_tokens/output_tokens) nella
+// forma Chat Completions (prompt_tokens/completion_tokens/total_tokens):
+// quella grezza non e' compatibile con i client.
+function toChatUsage(usage) {
+  if (!usage || typeof usage !== 'object') return undefined;
+  const prompt = typeof usage.input_tokens === 'number' ? usage.input_tokens : (usage.prompt_tokens || 0);
+  const completion = typeof usage.output_tokens === 'number' ? usage.output_tokens : (usage.completion_tokens || 0);
+  const out = {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: typeof usage.total_tokens === 'number' ? usage.total_tokens : prompt + completion,
+  };
+  const reasoningTokens = usage.output_tokens_details && usage.output_tokens_details.reasoning_tokens;
+  if (typeof reasoningTokens === 'number') out.completion_tokens_details = { reasoning_tokens: reasoningTokens };
+  return out;
+}
+
 function toChatCompletionsResponse(responsesJson, model) {
   const items = Array.isArray(responsesJson.output) ? responsesJson.output : [];
   let text = '';
@@ -680,12 +1016,17 @@ function toChatCompletionsResponse(responsesJson, model) {
         if (typeof part.text === 'string') text += part.text;
       }
     } else if (typeof item.type === 'string' && item.type.includes('reasoning')) {
-      // Il "summary" del reasoning (non il chain-of-thought grezzo, che di
-      // norma non viene esposto) puo' comparire in forme diverse.
-      if (typeof item.text === 'string') reasoningText += item.text;
-      else if (Array.isArray(item.summary)) {
-        reasoningText += item.summary.map((s) => (typeof s === 'string' ? s : s.text || '')).join('');
-      }
+      // Il reasoning puo' comparire come testo diretto, come summary (array
+      // di oggetti {type:'summary_text', text}) oppure come content array
+      // (reasoning_text / text): copriamo tutte le forme senza duplicare
+      // (di norma una sola di queste e' presente).
+      const push = (s) => {
+        if (typeof s === 'string' && s) reasoningText += s;
+        else if (s && typeof s === 'object' && typeof s.text === 'string') reasoningText += s.text;
+      };
+      if (Array.isArray(item.content) && item.content.length) item.content.forEach(push);
+      else if (Array.isArray(item.summary) && item.summary.length) item.summary.forEach(push);
+      else if (typeof item.text === 'string') push(item.text);
     }
   }
   if (!text && typeof responsesJson.output_text === 'string') text = responsesJson.output_text;
@@ -701,9 +1042,9 @@ function toChatCompletionsResponse(responsesJson, model) {
     choices: [{
       index: 0,
       message,
-      finish_reason: responsesJson.status === 'completed' ? 'stop' : (responsesJson.status || 'stop'),
+      finish_reason: mapResponsesFinishReason(responsesJson),
     }],
-    usage: responsesJson.usage,
+    usage: toChatUsage(responsesJson.usage),
   };
 
   return { ccJson, outputShape: reasoningText ? null : describeItems(items) };
@@ -728,6 +1069,11 @@ function createChatCompletionsSSEStream(upstreamBody, model, onDiagnostics) {
   const seenEventTypes = new Set();
   let reasoningSeen = false;
   let diagnosticsSent = false;
+  // Se il gateway non manda i delta ma solo l'oggetto finale in
+  // response.completed, recuperiamo il testo da lì senza duplicarlo quando i
+  // delta sono invece già stati inoltrati.
+  let emittedContent = false;
+  let emittedReasoning = false;
   const sendDiagnostics = () => {
     if (diagnosticsSent || !onDiagnostics) return;
     diagnosticsSent = true;
@@ -795,22 +1141,34 @@ function createChatCompletionsSSEStream(upstreamBody, model, onDiagnostics) {
           const type = event.type || '';
           seenEventTypes.add(type);
           if (type.includes('output_text.delta') && typeof event.delta === 'string') {
+            emittedContent = true;
             controller.enqueue(chunk({ content: event.delta }));
             enqueuedSomething = true;
           } else if (type.includes('reasoning') && typeof event.delta === 'string') {
             reasoningSeen = true;
+            emittedReasoning = true;
             controller.enqueue(chunk({ reasoning_content: event.delta }));
             enqueuedSomething = true;
-          } else if (type.includes('completed')) {
+          } else if (type.includes('completed') || type.includes('incomplete')) {
             sendDiagnostics();
-            const usage = event.response && event.response.usage;
-            controller.enqueue(chunk({}, 'stop', usage));
+            const responseObj = event.response && typeof event.response === 'object' ? event.response : {};
+            if (!emittedContent || !emittedReasoning) {
+              const msg = toChatCompletionsResponse(responseObj, model).ccJson.choices[0].message;
+              if (!emittedContent && msg.content) controller.enqueue(chunk({ content: msg.content }));
+              if (!emittedReasoning && msg.reasoning_content) controller.enqueue(chunk({ reasoning_content: msg.reasoning_content }));
+            }
+            controller.enqueue(chunk({}, mapResponsesFinishReason(responseObj), toChatUsage(responseObj.usage)));
             controller.enqueue(encoder.encode('data: [DONE]\n\n'));
             controller.close();
             return;
           } else if (type.includes('failed') || type === 'error') {
             sendDiagnostics();
-            controller.error(new Error(event.message || 'Errore dalla Responses API'));
+            upstreamReader.cancel().catch(() => {});
+            const message = event.message
+              || (event.error && event.error.message)
+              || (event.response && event.response.error && event.response.error.message)
+              || 'Errore dalla Responses API';
+            controller.error(new Error(message));
             return;
           }
           // altri tipi di evento (response.created, response.output_item.added,
@@ -838,10 +1196,10 @@ function createChatCompletionsSSEStream(upstreamBody, model, onDiagnostics) {
 // (callBedrockSmart, poi l'handler) non deve saperne la differenza. In
 // caso di errore la risposta passa cosi' com'e' (non tradotta): l'handler
 // la inoltra comunque al client come JSON di errore.
-async function fetchBedrockResponses(chatBody, headers, region, timeoutMs) {
+async function fetchBedrockResponses(chatBody, headers, region, timeoutMs, signal) {
   const responsesBody = toResponsesRequestBody(chatBody);
   const url = bedrockResponsesUrl(region);
-  const upstream = await fetchBedrock(responsesBody, headers, url, timeoutMs);
+  const upstream = await fetchBedrock(responsesBody, headers, url, timeoutMs, signal);
 
   if (!upstream.ok) return upstream;
 
@@ -855,7 +1213,7 @@ async function fetchBedrockResponses(chatBody, headers, region, timeoutMs) {
     return wrapped;
   }
 
-  const responsesJson = await upstream.json();
+  const responsesJson = await withTimeout(upstream.json(), timeoutMs);
   const { ccJson, outputShape } = toChatCompletionsResponse(responsesJson, chatBody.model);
   const wrapped = new Response(JSON.stringify(ccJson), { status: upstream.status, headers: { 'content-type': 'application/json' } });
   if (outputShape) wrapped._debugInfo = { outputShape };
@@ -865,12 +1223,12 @@ async function fetchBedrockResponses(chatBody, headers, region, timeoutMs) {
 // Punto unico di chiamata usato da callBedrockSmart: sceglie se passare da
 // Chat Completions (comportamento di sempre) o dalla traduzione Responses
 // API sopra, a seconda di responsesMode.
-async function fetchBedrockAny(chatBody, headers, route, responsesMode, timeoutMs) {
+async function fetchBedrockAny(chatBody, headers, route, responsesMode, timeoutMs, signal) {
   if (responsesMode) {
-    return fetchBedrockResponses(chatBody, headers, route.region, timeoutMs);
+    return fetchBedrockResponses(chatBody, headers, route.region, timeoutMs, signal);
   }
   const url = bedrockUrl(route.region, route.prefix);
-  return fetchBedrock(chatBody, headers, url, timeoutMs);
+  return fetchBedrock(chatBody, headers, url, timeoutMs, signal);
 }
 
 // Sceglie regione+path+protocollo giusti per il modello richiesto (hint
@@ -884,58 +1242,84 @@ async function fetchBedrockAny(chatBody, headers, route, responsesMode, timeoutM
 // Restituisce { response, url, region, prefix, responsesMode, corrected }
 // invece della sola response: i campi extra servono solo per il log delle
 // chiamate (vedi punto 11 in cima al file).
-async function callBedrockSmart(body, headers, timeoutMs) {
+async function callBedrockSmart(body, headers, timeoutMs, signal) {
   const model = body.model || '';
 
   // Modelli solo-runtime (Kimi K3): endpoint diverso, niente auto-correzioni Mantle.
   if (isRuntimeModel(model)) {
     const url = bedrockRuntimeUrl(RUNTIME_REGION);
-    const response = await fetchBedrock(body, headers, url, timeoutMs);
+    const response = await fetchBedrock(body, headers, url, timeoutMs, signal);
     return { response, url, region: RUNTIME_REGION, prefix: false, responsesMode: false, corrected: false };
   }
-  let finalRoute = resolveRoute(model);
+
+  const initialRoute = resolveRoute(model);
+  let route = { ...initialRoute };
   let responsesMode = usesResponsesApi(model);
   let corrected = false;
+  let response = null;
 
-  let response = await fetchBedrockAny(body, headers, finalRoute, responsesMode, timeoutMs);
+  // Fino a 4 tentativi: a volte serve piu' di una correzione insieme (es.
+  // regione E prefisso /openai/, oppure prefisso E passaggio a Responses
+  // API). Ogni combinazione viene provata una sola volta.
+  const tried = new Set();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const key = `${route.region}|${route.prefix ? 'o' : ''}|${responsesMode ? 'r' : 'c'}`;
+    if (tried.has(key)) break;
+    tried.add(key);
 
-  if (!response.ok) {
+    response = await fetchBedrockAny(body, headers, route, responsesMode, timeoutMs, signal);
+    if (response.ok) break;
+
     const errorText = await response.clone().text().catch(() => '');
-
+    let next = null;
     if (!responsesMode && isResponsesOnlyError(errorText)) {
-      const retryResponse = await fetchBedrockAny(body, headers, finalRoute, true, timeoutMs);
-      if (retryResponse.ok) {
-        responsesModeCache.add(model); // confermato: da ora questo modello parte subito in modalità Responses
-      }
-      response = retryResponse;
-      responsesMode = true;
-      corrected = true;
-    } else if (isRegionRoutingError(errorText) && finalRoute.region !== FALLBACK_REGION) {
-      const candidate = { region: FALLBACK_REGION, prefix: finalRoute.prefix };
-      const retryResponse = await fetchBedrockAny(body, headers, candidate, responsesMode, timeoutMs);
-      if (retryResponse.ok) {
-        routeCache.set(model, candidate);
-      }
-      response = retryResponse;
-      finalRoute = candidate;
-      corrected = true;
+      next = { region: route.region, prefix: route.prefix, responsesMode: true };
+    } else if (isRegionRoutingError(errorText) && route.region !== FALLBACK_REGION) {
+      next = { region: FALLBACK_REGION, prefix: route.prefix, responsesMode };
     } else if (!responsesMode && isPrefixRoutingError(errorText)) {
-      const candidate = { region: finalRoute.region, prefix: !finalRoute.prefix };
-      const retryResponse = await fetchBedrockAny(body, headers, candidate, false, timeoutMs);
-      if (retryResponse.ok) {
-        routeCache.set(model, candidate);
-      }
-      response = retryResponse;
-      finalRoute = candidate;
-      corrected = true;
+      next = { region: route.region, prefix: !route.prefix, responsesMode: false };
     }
+    if (!next) break;
+    route = { region: next.region, prefix: next.prefix };
+    responsesMode = next.responsesMode;
+    corrected = true;
+  }
+
+  // Ricorda solo cio' che ha funzionato davvero.
+  if (response && response.ok) {
+    if (route.region !== initialRoute.region || route.prefix !== initialRoute.prefix) {
+      routeCache.set(model, { ...route });
+    }
+    if (responsesMode) responsesModeCache.add(model);
   }
 
   const url = responsesMode
-    ? bedrockResponsesUrl(finalRoute.region)
-    : bedrockUrl(finalRoute.region, finalRoute.prefix);
+    ? bedrockResponsesUrl(route.region)
+    : bedrockUrl(route.region, route.prefix);
 
-  return { response, url, region: finalRoute.region, prefix: finalRoute.prefix, responsesMode, corrected };
+  return { response, url, region: route.region, prefix: route.prefix, responsesMode, corrected };
+}
+
+// Chiamata Freepi (Chat Completions standard): un solo endpoint, nessun
+// routing regionale. Se un modello ha "risposto male" per un parametro
+// (400/422), l'handler gestisce il downgrade del reasoning.
+async function callFreepi(body, headers, timeoutMs, signal) {
+  const response = await postJson(FREEPI_CHAT_URL, body, headers, timeoutMs, signal);
+  return { response, url: FREEPI_CHAT_URL };
+}
+
+// Helper di risposta sicura: non lancia mai se il client si e' gia'
+// disconnesso o se gli header sono gia' stati mandati (caso tipico:
+// eccezione a meta' stream dopo un 200). Restituisce false se non ha potuto
+// mandare nulla (il chiamante decide se loggare come "client disconnected").
+function respondJsonSafely(res, status, payload) {
+  if (res.headersSent || res.writableEnded || res.destroyed) return false;
+  try {
+    res.status(status).json(payload);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function handler(req, res) {
@@ -969,56 +1353,170 @@ async function handler(req, res) {
   // eccezione) cosi' compare sempre, non solo quando tutto va bene.
   let logEntry = null;
 
+  // Annulla la chiamata upstream se il client chiude la connessione.
+  // IMPORTANTE: si ascolta "close" su RES, non su REQ: in Node 16+ req
+  // emette "close" appena finito di leggere il body, cioe' prima ancora che
+  // la risposta parta, e il vecchio codice avrebbe cancellato lo stream
+  // all'istante. res "close" con writableEnded=false = client sparito.
+  const clientAbort = new AbortController();
+  let clientClosed = false;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+      clientAbort.abort();
+    }
+  });
+
   try {
     let body = req.body;
 
+    if (Buffer.isBuffer(body)) body = body.toString('utf8');
     // Se il body viene ricevuto come stringa, fai il parse in JSON
     if (typeof body === 'string') {
-      body = JSON.parse(body);
+      try {
+        body = JSON.parse(body);
+      } catch {
+        logEntry = { model: '(body non valido)', ok: false, httpStatus: 400, stream: false, error: 'Body JSON non valido' };
+        res.status(400).json({ error: 'Body JSON non valido.' });
+        await pushLog(logEntry);
+        return;
+      }
     }
-    if (!body || typeof body !== 'object') {
-      return res.status(400).json({ error: 'Body mancante o non valido.' });
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      logEntry = { provider: 'unknown', model: '(non specificato)', ok: false, httpStatus: 400, stream: false, error: 'Body mancante o non valido' };
+      res.status(400).json({ error: 'Body mancante o non valido.' });
+      await pushLog(logEntry);
+      return;
+    }
+    if (!body.model || typeof body.model !== 'string' || !body.model.trim()) {
+      logEntry = { provider: 'unknown', model: '(modello non specificato)', ok: false, httpStatus: 400, stream: false, error: 'Campo "model" mancante' };
+      res.status(400).json({
+        error: 'Campo "model" mancante. Es.: "deepseek-v4.1-flash" (Freepi) oppure "openai.gpt-5.4" (Bedrock).',
+      });
+      await pushLog(logEntry);
+      return;
     }
 
-    prepareBodyForRuntime(body);
+    // Decidi il provider dal nome modello: nomi Freepi come su Freepi
+    // ("deepseek-v4.1-flash") -> Freepi; id vendor Bedrock ("openai.gpt-5.4",
+    // "xai.grok-4.6", ...) -> Bedrock. "freepi/..." o "bedrock/..." forzano.
+    const route = classifyModel(body.model);
+    body.model = route.model;
+    const provider = route.freepi ? 'freepi' : 'bedrock';
     const model = body.model || '(modello non specificato)';
 
+    // Es. il client manda solo "/model" o "freepi/" senza il nome: meglio un
+    // 400 chiaro che una chiamata upstream destinata a fallire.
+    if (!route.model) {
+      logEntry = { provider, model: '(modello non specificato)', ok: false, httpStatus: 400, stream: Boolean(body.stream), error: 'Nome modello mancante dopo "/model" o il prefisso' };
+      res.status(400).json({
+        error: 'Nome modello mancante. Scrivi "/model deepseek-v4.1-flash" oppure semplicemente "deepseek-v4.1-flash".',
+      });
+      await pushLog(logEntry);
+      return;
+    }
+
+    if (route.freepi) prepareBodyForFreepi(body);
+    else prepareBodyForRuntime(body);
+
     // Iniezione dinamica del thinking/reasoning, con copia di sicurezza per il retry
-    const { originalBody, wasModified } = applyMaxThinking(body);
+    const { originalBody, wasModified } = applyMaxThinking(body, provider);
 
     logEntry = {
+      provider,
       model,
       stream: Boolean(body.stream),
       reasoningSkipped: !wasModified,
-      usedOverride: Boolean(findOverride(model)),
+      usedOverride: Boolean(findOverride(model, provider)),
       usedFallbackWithoutReasoning: false,
     };
 
-    // Copia e pulizia degli header
+    // Header verso Bedrock: copia del client, ripulita. Niente cookie,
+    // x-proxy-key o header del proxy; niente accept-encoding (cosi' upstream
+    // non comprime e i byte SSE possono essere inoltrati senza decomprimere).
+    const DROP_HEADERS = new Set([
+      'host', 'content-length', 'accept-encoding', 'connection', 'keep-alive',
+      'transfer-encoding', 'upgrade', 'cookie', 'x-proxy-key', 'origin',
+      'referer', 'te', 'trailer', 'proxy-authorization', 'proxy-connection',
+    ]);
     const headers = {};
     for (const [key, value] of Object.entries(req.headers)) {
-      if (key.toLowerCase() !== 'host' && key.toLowerCase() !== 'content-length') {
-        headers[key] = value;
-      }
+      const k = key.toLowerCase();
+      if (DROP_HEADERS.has(k) || k.startsWith('x-forwarded-') || k === 'forwarded') continue;
+      headers[k] = value;
     }
     headers['content-type'] = 'application/json';
+    headers['accept'] = body.stream ? 'text/event-stream' : 'application/json';
+    headers['accept-encoding'] = 'identity';
 
-    // Iniezione opzionale della chiave lato server (vedi commento in testa al file)
-    if (process.env.BEDROCK_API_KEY) {
-      headers['authorization'] = `Bearer ${process.env.BEDROCK_API_KEY}`;
-    }
+    let attempt;
 
-    // --- Chiamata a Bedrock: sceglie da sola il path /openai/ o normale,
-    // con timeout per non restare appesi fino al limite hard di Vercel ---
-    let attempt = await callBedrockSmart(body, headers, FETCH_TIMEOUT_MS);
+    if (route.freepi) {
+      const fheaders = freepiHeaders(req, Boolean(body.stream));
+      if (!fheaders) {
+        logEntry.httpStatus = 401;
+        logEntry.error = 'Chiave Freepi mancante';
+        respondJsonSafely(res, 401, {
+          error: 'Chiave Freepi mancante: imposta FREEPI_API_KEY su Vercel (consigliato) oppure inserisci la chiave Freepi nel campo API key dell\'app.',
+        });
+        await pushLog(logEntry);
+        return;
+      }
 
-    // --- Retry dinamico: se il modello ha rifiutato i parametri di
-    // reasoning appena aggiunti, ritenta UNA volta senza, invece di
-    // bloccare la chat. Questo è il pezzo che ti protegge quando cambi
-    // modello o quando ne esce uno nuovo con un formato diverso. ---
-    if (!attempt.response.ok && wasModified) {
-      attempt = await callBedrockSmart(originalBody, headers, FETCH_TIMEOUT_MS);
-      logEntry.usedFallbackWithoutReasoning = true;
+      attempt = await callFreepi(body, fheaders, FETCH_TIMEOUT_MS, clientAbort.signal);
+
+      // Retry dinamico per Freepi: "max" e' il massimo, ma se l'API lo
+      // rifiuta come parametro si scende a "high" e infine si riprova senza
+      // reasoning, invece di far fallire la chat.
+      if (!attempt.response.ok && wasModified) {
+        const status = attempt.response.status;
+        const errorText = await attempt.response.clone().text().catch(() => '');
+        if (shouldRetryWithoutReasoning(status, errorText)) {
+          let resolved = false;
+          if (body.reasoning_effort && body.reasoning_effort !== 'high') {
+            const highBody = structuredClone(body);
+            highBody.reasoning_effort = 'high';
+            const highAttempt = await callFreepi(highBody, fheaders, FETCH_TIMEOUT_MS, clientAbort.signal);
+            if (highAttempt.response.ok) {
+              attempt = highAttempt;
+              logEntry.usedReasoningDowngrade = 'high';
+              resolved = true;
+            } else {
+              const highErrorText = await highAttempt.response.clone().text().catch(() => '');
+              if (!shouldRetryWithoutReasoning(highAttempt.response.status, highErrorText)) {
+                // Errore non legato ai parametri (auth, rate limit...): inutile insistere.
+                attempt = highAttempt;
+                resolved = true;
+              }
+            }
+          }
+          if (!resolved) {
+            attempt = await callFreepi(originalBody, fheaders, FETCH_TIMEOUT_MS, clientAbort.signal);
+            logEntry.usedFallbackWithoutReasoning = true;
+          }
+        }
+      }
+    } else {
+      // Iniezione opzionale della chiave lato server (vedi commento in testa al file)
+      if (process.env.BEDROCK_API_KEY) {
+        headers['authorization'] = `Bearer ${envApiKey('BEDROCK_API_KEY')}`;
+      }
+
+      // --- Chiamata a Bedrock: sceglie da sola il path /openai/ o normale,
+      // con timeout per non restare appesi fino al limite hard di Vercel ---
+      attempt = await callBedrockSmart(body, headers, FETCH_TIMEOUT_MS, clientAbort.signal);
+
+      // --- Retry dinamico: se il modello ha rifiutato i parametri di
+      // reasoning appena aggiunti (solo 400/422 o 5xx che citano il
+      // reasoning), ritenta UNA volta senza, invece di bloccare la chat. ---
+      if (!attempt.response.ok && wasModified) {
+        const status = attempt.response.status;
+        const errorText = await attempt.response.clone().text().catch(() => '');
+        if (shouldRetryWithoutReasoning(status, errorText)) {
+          attempt = await callBedrockSmart(originalBody, headers, FETCH_TIMEOUT_MS, clientAbort.signal);
+          logEntry.usedFallbackWithoutReasoning = true;
+        }
+      }
     }
 
     logEntry.url = attempt.url;
@@ -1029,35 +1527,38 @@ async function handler(req, res) {
     logEntry.httpStatus = attempt.response.status;
     logEntry.ok = attempt.response.ok;
     // "Compatibile con il reasoning" nella pratica = i parametri erano nella
-    // richiesta mandata E Bedrock l'ha accettata (nessun retry, nessun errore).
+    // richiesta mandata E l'upstream l'ha accettata (nessun retry, nessun errore).
     logEntry.reasoningAccepted = wasModified && !logEntry.usedFallbackWithoutReasoning && attempt.response.ok;
 
-    // Se AWS restituisce ancora un errore, restituisci il JSON di errore
+    // Se l'upstream restituisce ancora un errore, restituisci il JSON di errore
     if (!attempt.response.ok) {
-      const errorData = await attempt.response.json().catch(() => ({ error: 'Errore risposta AWS' }));
+      const errorData = await withTimeout(
+        attempt.response.json().catch(() => ({ error: 'Errore risposta upstream' })),
+        FETCH_TIMEOUT_MS,
+      ).catch(() => ({ error: 'Errore risposta upstream' }));
       logEntry.error = (errorData && (errorData.error?.message || errorData.error)) || 'Errore sconosciuto';
       logEntry.reasoningDetected = false;
-      res.status(attempt.response.status).json(errorData); // risposta al client subito
-      await pushLog(logEntry); // poi salva il log (anche su Redis se collegato), senza far aspettare il client
+      respondJsonSafely(res, attempt.response.status, errorData);
+      await pushLog(logEntry);
       return;
     }
 
     // GESTIONE STREAMING (se il client richiede stream: true)
     if (body.stream) {
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('X-Accel-Buffering', 'no');
       res.status(attempt.response.status);
 
       const reader = attempt.response.body.getReader();
 
       // Rilevazione "sta ragionando" in streaming: senza fare il parse
       // completo di ogni evento SSE (costoso e fragile su frammenti a
-      // metà), cerca la comparsa del campo "reasoning_content" nel testo
-      // grezzo dei chunk e ne accumula un'anteprima, senza toccare i byte
-      // che vengono comunque inoltrati al client invariati.
+      // metà), cerca la comparsa del campo "reasoning_content" (o
+      // "reasoning") nel testo grezzo dei chunk e ne accumula un'anteprima,
+      // senza toccare i byte che vengono comunque inoltrati al client invariati.
       const decoder = new TextDecoder();
-      const reasoningRe = /"reasoning_content"\s*:\s*"((?:\\.|[^"\\])*)"/g;
+      const reasoningRe = /"(?:reasoning_content|reasoning)"\s*:\s*"((?:\\.|[^"\\])*)"/g;
       let reasoningDetected = false;
       let reasoningPreview = '';
       let logged = false;
@@ -1079,21 +1580,65 @@ async function handler(req, res) {
         return finalizeLogPromise;
       };
 
-      // Se Janitor chiude la connessione (utente cambia chat, riprova, ecc.),
-      // interrompi anche la lettura da Bedrock invece di continuare a
-      // generare (e pagare) token che nessuno riceverà.
-      req.on('close', () => {
+      // Se il client chiude la connessione (utente cambia chat, riprova,
+      // ecc.), interrompi anche la lettura upstream invece di continuare a
+      // generare token che nessuno riceverà. Il controller globale
+      // (clientAbort) annulla il fetch; qui cancelliamo anche il reader.
+      const onClose = () => {
+        if (res.writableEnded) return;
         reader.cancel().catch(() => {});
         finalizeLog('connessione chiusa dal client durante lo stream').catch(() => {});
-      });
+      };
+      res.on('close', onClose);
 
       while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        res.write(value);
+        let chunk;
+        try {
+          chunk = await idleRead(reader, FETCH_TIMEOUT_MS);
+        } catch (readErr) {
+          if (clientClosed || res.destroyed) break; // client sparito: niente da mandare
+          // Errore upstream a meta' stream: gli header sono gia' stati
+          // mandati (status 200), quindi NON si puo' rispondere con un JSON:
+          // il vecchio codice finiva in catch e lanciava ERR_HTTP_HEADERS_SENT.
+          // Segnaliamo l'errore dentro lo stream SSE e chiudiamo pulito.
+          const isIdle = readErr && readErr.code === 'UPSTREAM_IDLE_TIMEOUT';
+          const message = isIdle
+            ? 'Timeout inattivo: il modello non manda più dati.'
+            : (readErr && readErr.message) || 'Errore durante lo stream upstream.';
+          logEntry.error = message;
+          logEntry.exception = true;
+          if (!res.writableEnded && !res.destroyed) {
+            try {
+              res.write(`data: ${JSON.stringify({ error: { message, type: isIdle ? 'timeout' : 'upstream_error' } })}\n\n`);
+              res.write('data: [DONE]\n\n');
+              res.end();
+            } catch {}
+          }
+          await finalizeLog(`errore stream: ${message}`).catch(() => {});
+          res.off('close', onClose);
+          return;
+        }
+        if (chunk.done) break;
+        if (clientClosed || res.destroyed) break;
+
+        // Backpressure: se il client e' lento, aspetta il drain invece di
+        // accumulare tutto in memoria.
+        const canContinue = res.write(chunk.value);
+        if (!canContinue) {
+          await new Promise((resolve) => {
+            const onDone = () => {
+              res.off('drain', onDone);
+              res.off('close', onDone);
+              resolve();
+            };
+            res.once('drain', onDone);
+            res.once('close', onDone);
+          });
+        }
+        if (clientClosed || res.destroyed) break;
 
         if (reasoningPreview.length < REASONING_PREVIEW_CHARS) {
-          const chunkText = decoder.decode(value, { stream: true });
+          const chunkText = decoder.decode(chunk.value, { stream: true });
           reasoningRe.lastIndex = 0;
           let m;
           while ((m = reasoningRe.exec(chunkText)) && reasoningPreview.length < REASONING_PREVIEW_CHARS) {
@@ -1106,34 +1651,67 @@ async function handler(req, res) {
           }
         }
       }
+
+      res.off('close', onClose);
+      if (clientClosed || res.destroyed) {
+        await finalizeLog('connessione chiusa dal client durante lo stream').catch(() => {});
+        return;
+      }
       res.end(); // segnale di fine stream al client, subito
       await finalizeLog(); // poi salva il log (anche su Redis se collegato)
       return;
     }
 
     // GESTIONE RISPOSTA NORMALE (senza streaming)
-    const data = await attempt.response.json();
+    const data = await withTimeout(attempt.response.json(), FETCH_TIMEOUT_MS);
     const reasoningText = getReasoningText(data?.choices?.[0]?.message);
     logEntry.reasoningDetected = Boolean(reasoningText && reasoningText.trim());
     if (reasoningText) logEntry.reasoningPreview = reasoningText.slice(0, REASONING_PREVIEW_CHARS);
     if (!logEntry.reasoningDetected && attempt.response._debugInfo) {
       logEntry.debugInfo = attempt.response._debugInfo;
     }
-    res.status(attempt.response.status).json(data); // risposta al client subito
-    await pushLog(logEntry); // poi salva il log (anche su Redis se collegato)
+    respondJsonSafely(res, attempt.response.status, data);
+    await pushLog(logEntry);
     return;
 
   } catch (err) {
-    if (err.name === 'AbortError') {
-      res.status(504).json({ error: 'Timeout nella richiesta a Bedrock.' });
-    } else {
-      res.status(500).json({ error: err.message });
-    }
+    const errCode = err && err.code;
+    const clientGone = clientClosed || res.destroyed;
+    const timedOut = !clientGone && (
+      errCode === 'UPSTREAM_IDLE_TIMEOUT'
+      || errCode === 'ABORT_ERR'
+      || (err && (err.name === 'AbortError' || err.name === 'TimeoutError'))
+    );
+    const message = timedOut
+      ? 'Timeout nella richiesta upstream.'
+      : ((err && err.message) || 'Errore sconosciuto');
+
     if (logEntry) {
-      logEntry.error = err.message;
+      logEntry.error = message;
       logEntry.exception = true;
-      await pushLog(logEntry);
+      if (clientGone) logEntry.note = 'connessione chiusa dal client';
+      else if (!res.headersSent) logEntry.httpStatus = timedOut ? 504 : 500;
     }
+
+    if (!clientGone) {
+      if (res.headersSent) {
+        // Streaming gia' iniziato (200 mandato): chiudi lo stream SSE in modo
+        // pulito invece di tentare un JSON, che lancerebbe ERR_HTTP_HEADERS_SENT.
+        const isSse = String(res.getHeader('content-type') || '').includes('text/event-stream');
+        try {
+          if (!res.writableEnded) {
+            if (isSse) {
+              res.write(`data: ${JSON.stringify({ error: { message, type: timedOut ? 'timeout' : 'proxy_error' } })}\n\n`);
+              res.write('data: [DONE]\n\n');
+            }
+            res.end();
+          }
+        } catch {}
+      } else {
+        respondJsonSafely(res, timedOut ? 504 : 500, { error: message });
+      }
+    }
+    if (logEntry) await pushLog(logEntry);
     return;
   }
 }
